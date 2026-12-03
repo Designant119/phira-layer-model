@@ -1,0 +1,7 @@
+tmp/
+__pycache__/
+*.npz
+*.pyc
+*.zip
+step3_notes_dedup.csv
+step4*.png
