@@ -89,6 +89,7 @@ def _reuse8(x):
 
 def song_traits(x, b, t):
     """整曲 6 维曲风: 相邻|dx|中位, mean|x|, 8条内精确复用, lag-1 精确, 紧双押占比, 中线占比"""
+    x = np.asarray(x, float); b = np.asarray(b, float)
     s, dt, adx = symbols(x, b); z = dt <= 1e-9; nz = ~z
     dxmed = float(np.median(adx[nz])) if nz.any() else 4.0
     lag1 = float((adx < 0.15).mean()) if len(adx) else 0.0
