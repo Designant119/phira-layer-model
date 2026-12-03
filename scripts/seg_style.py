@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import torch; torch.set_num_threads(2)
 import ar_core as ac, diff_core as dc, ar_core_cal as acc, feel_eval_lib as E
 import feel_metrics as M
+import feel_metrics as M
 from feel_metrics import order, song_traits, TNAMES
 
 NB = acc.NB; B, S = acc.N_BUCKET, acc.N_STATE
@@ -50,13 +51,16 @@ def accumulate(H, fam, dx, drag, st, bk):
     np.add.at(H, (bk[1:][ok], st[1:][ok], f[ok], drag[ok].astype(int), acc.bin_of(dx)[ok]), 1)
 
 
-def real_side(charts_tr, mu, sd):
-    """真谱侧: 近期跳变中位的三分位切点 (训练曲) + 分表直方图 H_real[桶, 状态, 家族, drag, 桶]"""
+def real_side(charts_tr, mu, sd, B=4, drag_bit=False, fill=(np.nan, np.nan)):
+    """真谱侧: 近期跳变中位的三分位切点 (训练曲) + 分表直方图 H_real[曲风桶, 状态, 家族, drag, 桶]。
+    曲风桶 4 个 (6 维模型) 或 8 个 (v6 起多一位 drag 黏度); 真谱的曲风用它自己的整曲性状"""
     WW = np.concatenate([recent_width(c['x'], c['b'])[8:] for c in charts_tr]); cw = tuple(np.nanpercentile(WW, [100 / 3, 200 / 3]))
     H = np.zeros((B, S, 5, 2, NB))
     for c in charts_tr:
         x, b, t = order(c['x'], c['b'], c['t']); n = len(x)
-        st = acc.state_series(x, b, cw); bk = np.full(n, acc.style_bucket((song_traits(x, b, t) - mu) / sd))
+        st = acc.state_series(x, b, cw)
+        trait = M.song_traits8(x, b, t, fill) if drag_bit else song_traits(x, b, t)
+        bk = np.full(n, acc.style_bucket((trait - mu) / sd, drag_bit))
         accumulate(H, label_chart(x, b, t), np.abs(np.diff(x)), (t[1:] == 1) & (t[:-1] == 1) & (np.diff(b) > 1e-9), st, bk)
     return H, cw
 
@@ -68,6 +72,7 @@ def _level(Hr, Hm):
 
 def fit_ratio(Hr, Hm, use_state, use_bucket, kappa=40.0):
     """比值 = 真谱直方图 / 模型直方图; 由粗到细: 细表按自身计数 n/(n+kappa) 收缩到粗表。返回 [桶, 状态, 家族, drag, 桶]"""
+    B = Hr.shape[0]
     r0, _ = _level(Hr.sum((0, 1)), Hm.sum((0, 1)))
     R = np.broadcast_to(r0[None, None], (B, S, 5, 2, NB)).copy()
     if use_state:      # 状态表 [状态, 家族, drag, 桶] → [1, 状态, 家族, drag, 桶]
@@ -122,9 +127,10 @@ def main():
     a = ap.parse_args(); t0 = time.time()
     R, bands, charts = E.real_ref(); pooled = E.pooled_train(charts); bench = E.bench_set(charts)[:a.songs]
     m, ck = acc.load(); mu, sd = np.asarray(ck['mu']), np.asarray(ck['sd']); styles = ck['style_table']
+    DRAG = int(ck.get('n_style', 6)) == 8; B = 8 if DRAG else 4; fill = tuple(ck.get('fill', (np.nan, np.nan)))   # v6 起: 曲风桶多一位 drag 黏度
     rng0 = np.random.RandomState(0); pick = [styles[rng0.randint(len(styles))][2] for _ in bench]
     tr, te = dc.split_songs([c['file'] for c in charts]); charts_tr = [c for c in charts if c['file'] in tr]
-    Hr, cw = real_side(charts_tr, mu, sd)
+    Hr, cw = real_side(charts_tr, mu, sd, B, DRAG, fill)
     print(f"训练曲谱 {len(charts_tr)}; 状态切点: 近期跳变中位 {cw[0]:.2f}/{cw[1]:.2f} 格; 用时 {time.time()-t0:.0f}s", flush=True)
     hs = Hr.sum((2, 3, 4)); print("真谱各状态的 note 占比 (%): " + " ".join(f"s{i}:{100*hs[:, i].sum()/hs.sum():.1f}" for i in range(S)))
     print("真谱各曲风桶的 note 占比 (%): " + " ".join(f"b{i}:{100*hs[i].sum()/hs.sum():.1f}" for i in range(B)))
@@ -135,11 +141,11 @@ def main():
     def gen(k, seed, calib, jitter=False):
         c = bench[k]; zq = jitter_seq(c['b'], acc.standardize(pick[k], ck), seed) if jitter else None
         x, fam = acc.sample_chart_cal(m, ck, c['b'], c['t'], pick[k], seed, calib, z_seq=zq, return_fam=True)
-        bk = np.full(len(x), acc.style_bucket(acc.standardize(pick[k], ck))) if zq is None else np.array([acc.style_bucket(zq[s]) for s in range(0, len(x), ac.L) for _ in range(min(ac.L, len(x) - s))])
+        bk = np.full(len(x), acc.style_bucket(acc.standardize(pick[k], ck), DRAG)) if zq is None else np.array([acc.style_bucket(zq[s], DRAG) for s in range(0, len(x), ac.L) for _ in range(min(ac.L, len(x) - s))])
         return x, fam, c, bk
 
     def model_hist(items):
-        H = np.zeros((B, S, 5, 2, NB))
+        H = np.zeros_like(Hr)
         for x, fam, c, bk in items:
             t_, b_ = c['t'], c['b']; accumulate(H, fam, np.abs(np.diff(x)), (t_[1:] == 1) & (t_[:-1] == 1) & (np.diff(b_) > 1e-9), acc.state_series(x, b_, cw), bk)
         return H
@@ -150,9 +156,9 @@ def main():
     results = []
     for name, use_state, use_bucket, jitter in CONFIGS:
         if a.configs and name not in a.configs.split(','): continue
-        R1 = np.clip(fit_ratio(Hr, Hm0, use_state, use_bucket), 0.25, 4.0); calib1 = acc.Calib(R1, cw)
+        R1 = np.clip(fit_ratio(Hr, Hm0, use_state, use_bucket), 0.25, 4.0); calib1 = acc.Calib(R1, cw, drag_bit=DRAG)
         items1 = [gen(k, 1000 * k + s, calib1, jitter) for k in range(len(bench)) for s in range(rs)]
-        R2 = np.clip(R1 * fit_ratio(Hr, model_hist(items1), use_state, use_bucket), 0.25, 4.0); calib2 = acc.Calib(R2, cw)
+        R2 = np.clip(R1 * fit_ratio(Hr, model_hist(items1), use_state, use_bucket), 0.25, 4.0); calib2 = acc.Calib(R2, cw, drag_bit=DRAG)
         finals = [gen(k, 1000 * k, calib2, jitter) for k in range(len(bench))]
         results.append((name, use_state, use_bucket, jitter, R2, finals))
         print(f"[{name}] 两轮估表 + 终版生成完毕 用时 {time.time()-t0:.0f}s", flush=True)
@@ -186,7 +192,7 @@ def main():
         return (len(e['viol']), -e['gate'], float(np.nanmean(d)) if np.isfinite(d).any() else 3.0)
     order_ = sorted(evs, key=lambda ne: badness(ne[1]))
     best_name, best_ev = order_[0]; best = [r for r in results if r[0] == best_name][0]
-    np.savez(a.out, table=best[4], cw=np.array(cw), mu=mu, sd=sd, config=best_name)
+    np.savez(a.out, table=best[4], cw=np.array(cw), mu=mu, sd=sd, config=best_name, drag_bit=DRAG)
     os.makedirs(os.path.join(E.W, 'tmp', 'eval', 'seg'), exist_ok=True)
     for k, (x, fam, c, bk) in enumerate(best[5]):
         pd.DataFrame(dict(beat=c['b'], type=[TNAMES[v] for v in c['t']], x=x)).to_csv(os.path.join(E.W, 'tmp', 'eval', 'seg', f'{k}_s0.csv'), index=False)

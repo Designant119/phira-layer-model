@@ -19,18 +19,29 @@ def main():
     R, bands, charts = E.real_ref(); pooled = E.pooled_train(charts); bench = E.bench_set(charts)
     tr, te = dc.split_songs([c['file'] for c in charts])
     old10 = sorted([c for c in charts if c['file'] in te and c['diff'] == 'IN' and 100 <= len(c['x']) <= 700], key=lambda c: len(c['x']))[:10]
-    ztr = np.load(os.path.join(E.W, 'tmp', 'ar_chunks_v3.npz'), allow_pickle=True); sel = np.random.RandomState(0).choice(len(ztr['X']), 5000, replace=False)
-    Dtr = tuple(ztr[k][sel] for k in KEYS)
-    zte = np.load(os.path.join(E.W, 'tmp', 'ar_chunks_v3_test.npz'), allow_pickle=True); Dte = tuple(zte[k] for k in KEYS)
-    print(f"块: 训练 {len(Dtr[0])} (见过), 测试 {len(Dte[0])} (没见过); 旧口径补全 {len(old10)} 首; bench {len(bench)} 首", flush=True)
-    res = {}
+    print(f"旧口径补全 {len(old10)} 首; bench {len(bench)} 首", flush=True)
+    res = {}; DCACHE = {}
+
+    def chunks_for(ck):     # 块的缓存跟着曲风维数走: 6 维模型用 v3 的缓存, 8 维模型 (v6 起) 现建并缓存
+        s8 = int(ck.get('n_style', 6)) == 8
+        if s8 in DCACHE: return DCACHE[s8]
+        if not s8:
+            ztr = np.load(os.path.join(E.W, 'tmp', 'ar_chunks_v3.npz'), allow_pickle=True); sel = np.random.RandomState(0).choice(len(ztr['X']), 5000, replace=False)
+            Dtr = tuple(ztr[k][sel] for k in KEYS); zte = np.load(os.path.join(E.W, 'tmp', 'ar_chunks_v3_test.npz'), allow_pickle=True); Dte = tuple(zte[k] for k in KEYS)
+        else:
+            Dtr = ac.build_chunks(('train',), True, cache=os.path.join(E.W, 'tmp', 'ar_chunks_v6_train1.npz'), style8=True)
+            sel = np.random.RandomState(0).choice(len(Dtr[0]), 5000, replace=False); Dtr = tuple(np.asarray(d)[sel] for d in Dtr[:6])
+            Dte = ac.build_chunks(('test',), False, cache=os.path.join(E.W, 'tmp', 'ar_chunks_v6_test.npz'), style8=True)[:6]
+        DCACHE[s8] = (Dtr, Dte); print(f"块 (曲风 {8 if s8 else 6} 维): 训练 {len(Dtr[0])} (见过), 测试 {len(Dte[0])} (没见过)", flush=True)
+        return DCACHE[s8]
     for path in sys.argv[1:]:
         m, ck = acc.load(path); styles = ck['style_table']; r = {}
+        Dtr, Dte = chunks_for(ck)
         r['train_chunks'] = ac.eval_chunks(m, Dtr); r['test_chunks'] = ac.eval_chunks(m, Dte)
         for nm, (tk, lk) in {'greedy': (1, 0), 'look': (6, 3)}.items():
             h = n = t3 = 0
             for c in old10:
-                K = A.group_first(c['b']); st = song_traits(c['x'][K], c['b'][K], c['t'][K])
+                K = A.group_first(c['b']); st = acc.own_style(c['x'][K], c['b'][K], c['t'][K], ck)
                 out, top3 = A.complete_chart(m, ck, c['b'], c['t'], c['x'], K, st, None, tk, lk)
                 a = A.metrics(out, top3, c, K); h += a['mate1']; n += a['nm']; t3 += a['t3']
             r['complete_' + nm] = dict(mate1=h / max(n, 1), t3=t3 / max(n, 1), nm=int(n))

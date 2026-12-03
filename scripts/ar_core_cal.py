@@ -14,6 +14,7 @@ import os, sys, numpy as np, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ar_core as ac
 import diff_core as dc
+import feel_metrics as M
 
 EDGES = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 16.001])
 NB = len(EDGES) - 1
@@ -39,20 +40,31 @@ DRAG0 = np.zeros(ac.V, int); DRAG1 = np.ones(ac.V, int)
 
 
 def load(ckpt=None):
-    """默认 models/ar_v3.pt; 环境变量 AR_MODEL 或 ckpt 可指定别的检查点 (如 models/ar_v5.pt)。"""
+    """默认 CKPT_PATH (生产: models/ar_v5b.pt); 环境变量 AR_MODEL 或 ckpt 可指定别的检查点。"""
     p = ckpt or os.environ.get('AR_MODEL') or CKPT_PATH
     if not os.path.exists(p): p = os.path.join(dc.W, 'tmp', 'ar_v3.pt')
     return ac.load_ar(p)
 
 
 def standardize(style, ck):
-    """原始曲风 → z 分数 (模型训练时用的就是 z 分数)"""
-    return (np.asarray(style, float) - np.asarray(ck['mu'])) / np.asarray(ck['sd'])
+    """原始曲风 → z 分数 (模型训练时用的就是 z 分数)。维数必须与检查点一致 (旧 6 维, v6 起 8 维)"""
+    style = np.asarray(style, float)
+    if len(style) != len(np.asarray(ck['mu'])): raise ValueError(f'曲风是 {len(style)} 维, 模型要 {len(np.asarray(ck["mu"]))} 维')
+    return (style - np.asarray(ck['mu'])) / np.asarray(ck['sd'])
 
 
-def style_bucket(z):
-    """z: 已标准化曲风 → 0..3: (dxmed 高于训练均值?)*2 + (reuse8 高于训练均值?)"""
-    z = np.asarray(z, float); return int(z[0] > 0) * 2 + int(z[2] > 0)
+def own_style(x, b, t, ck):
+    """一张谱自己的曲风向量 (原始值), 维数跟着检查点走: 6 维模型给 6 维, v6 (n_style=8) 给 8 维 (drag 两维缺失时用检查点里的填充值)"""
+    if ck.get('n_style', ac.SB) == 8: return M.song_traits8(x, b, t, ck.get('fill', (1.28, 0.14)))
+    return M.song_traits(x, b, t)
+
+
+def style_bucket(z, drag_bit=False):
+    """z: 已标准化曲风 → 曲风桶 0..3: (dxmed 高于训练均值?)*2 + (reuse8 高于训练均值?);
+    drag_bit=True (v6 起) 再加一位 drag 同列率是否高于训练均值 → 0..7"""
+    z = np.asarray(z, float); bk = int(z[0] > 0) * 2 + int(z[2] > 0)
+    if drag_bit: bk += 4 * int(z[7] > 0)
+    return bk
 
 
 def bin_of(d): return np.clip(np.searchsorted(EDGES, np.asarray(d, float), side='right') - 1, 0, NB - 1)
@@ -84,8 +96,9 @@ def state_series(x, b, cw):
 
 
 class Calib:
-    def __init__(self, table, cw=(2.5, 4.0), name=''):
-        self.table = np.asarray(table, float); self.cw = tuple(float(v) for v in cw); self.name = name
+    def __init__(self, table, cw=(2.5, 4.0), name='', drag_bit=False):
+        """table [曲风桶, 局部状态, 家族, 连续drag, 距离桶]; drag_bit=True 表示曲风桶含 drag 黏度位 (8 桶, 需 8 维曲风模型)"""
+        self.table = np.asarray(table, float); self.cw = tuple(float(v) for v in cw); self.name = name; self.drag_bit = bool(drag_bit)
 
     @classmethod
     def global_(cls, arr, name=''):
@@ -104,7 +117,8 @@ def load_calib(path=None):
     if not os.path.exists(p): p = os.path.join(dc.W, 'tmp', 'eval', 'v3c_ratio.npy')
     if not os.path.exists(p): return None
     if p.endswith('.npz'):
-        z = np.load(p, allow_pickle=True); return Calib(z['table'], tuple(z['cw']), name=p)
+        z = np.load(p, allow_pickle=True)
+        return Calib(z['table'], tuple(z['cw']), name=p, drag_bit=bool(z['drag_bit']) if 'drag_bit' in z.files else False)
     return Calib.global_(np.load(p), name=p)
 
 
@@ -131,12 +145,15 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
     """b: beats, t: 类型码 (Tap0/Drag1/Hold2/Flick3)。style: 原始 6 维曲风; z_seq: 可选的逐 note 标准化曲风 (覆盖 style)。
     返回位置 x (格); return_fam=True 时再返回逐 note 的 token 家族。calib=None 时退化为未校准的 v3。"""
     z_song = standardize(style, ck); b = np.asarray(b, float); t = np.asarray(t, int)
+    drag_bit = bool(calib is not None and calib.drag_bit)
+    if drag_bit and len(z_song) < 8: raise ValueError('校准表按 drag 黏度分桶 (8 桶), 需要 8 维曲风的模型 (v6 起); 换模型或换表')
+    if calib is not None and calib.table.shape[0] != (8 if drag_bit else 4): raise ValueError(f'校准表形状 {calib.table.shape} 与 drag_bit={drag_bit} 不符')
     n = len(b); RF = ac.rhythm_feats(b, t); refs = ac.rhythm_refs(b, t)
     out = np.zeros(n); fam = np.full(n, -1, int)
     ls = LocalState(calib.cw) if calib is not None else None
     rng = np.random.RandomState(seed); torch.manual_seed(int(rng.randint(1 << 30)))
     for s in range(0, n, ac.L):
-        m_ = min(ac.L, n - s); z = z_song if z_seq is None else np.asarray(z_seq[s], float); bk = style_bucket(z)
+        m_ = min(ac.L, n - s); z = z_song if z_seq is None else np.asarray(z_seq[s], float); bk = style_bucket(z, drag_bit)
         CF = dc.ctx_feats(out, b, t); cond = dc.chunk_cond(out, b, t, RF, CF, s, z)
         ctx_x, ctx_ok = ac.ctx_from_cond(cond); ref_x, ref_ok = refs_block(out, refs, s, m_)
         cond_t = torch.from_numpy(cond)[None]; toks = np.full(ac.L, -1, int); xs = np.zeros(ac.L)
@@ -150,10 +167,12 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                 if i < ac.N_LAG: logits[ac.LAG0 + i: ac.LAG0 + ac.N_LAG] = -1e9
                 logits[ac.REF0: ac.REF0 + ac.N_REF * ac.N_OFF][np.repeat(~ref_ok[i], ac.N_OFF)] = -1e9
                 p = np.exp(logits - logits.max())
-                if calib is not None and (i >= 1 or ctx_ok[-1]):
+                if i >= 1 or ctx_ok[-1]:
                     prev = xs[i - 1] if i >= 1 else ctx_x[-1]
-                    p = p * calib.mult(ls.index(), bk, DRAG1 if (g >= 1 and t[g] == 1 and t[g - 1] == 1) else DRAG0,
-                                       bin_of(np.abs(token_positions(i, xs, ctx_x, ref_x) - prev)))
+                    xt = token_positions(i, xs, ctx_x, ref_x)
+                    p[np.abs(xt) > 7.9] = 0.0      # 场地边界: 真谱 |x| <= 7.79; 「先例+偏移」「相对移动」会把位置推出 ±8, 这里屏蔽
+                    if calib is not None:
+                        p = p * calib.mult(ls.index(), bk, DRAG1 if (g >= 1 and t[g] == 1 and t[g - 1] == 1) else DRAG0, bin_of(np.abs(xt - prev)))
                 p /= p.sum(); tok = int(rng.choice(ac.V, p=p))
                 toks[i] = tok; xs[i] = ac.resolve(i, tok, xs, ctx_x, ref_x); fam[g] = ac.token_family(tok)
                 if ls is not None and g >= 1: ls.push(out[g - 1], xs[i], bool(abs(b[g] - b[g - 1]) <= 1e-9))
