@@ -110,7 +110,7 @@ def win_summary(xs_list, cs):
 
 def violations(sr, cr, gate, ks):
     v = [f'{n}std' for i, n in enumerate(WNAMES) if not 0.8 <= sr[i] <= 1.2]
-    v += [f'{n}corr' for i, n in enumerate(['dxmed', 'reuse8', 'dsame']) if not 0.5 <= cr[i] <= 1.5]
+    v += [f'{n}corr' for i, n in ((0, 'dxmed'), (1, 'reuse8'), (3, 'dsame')) if not 0.5 <= cr[i] <= 1.5]   # cr 的列是 dxmed/reuse8/meanabs/dsame
     if gate < 0.95: v.append('gate')
     return v
 

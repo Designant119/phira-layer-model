@@ -80,12 +80,13 @@ def ctx_from_cond(cond):
 
 
 class ARModel(nn.Module):
-    def __init__(self, hidden=512, n_ref=N_REF):
-        super().__init__(); self.n_ref = n_ref; self.V = V
+    def __init__(self, hidden=512, n_ref=N_REF, dropout=0.0):
+        """dropout: 隐层 dropout 比例 (函数式实现, 不改变权重文件的结构, 旧检查点照常加载)"""
+        super().__init__(); self.n_ref = n_ref; self.V = V; self.p = float(dropout)
         self.emb = nn.Embedding(V, EMB)
         self.mlp = nn.Sequential(nn.Linear(COND_DIM + L * (EMB + 2) + STEP_EMB + 2 * n_ref, hidden), nn.SiLU(),
                                  nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, V))
-        i = np.arange(L); half = STEP_EMB // 2; fr = np.exp(np.arange(half) * (-np.log(100.0) / half))
+        i = np.arange(L); half = STEP_EMB // 2; fr = np.exp(np.arange(half) * (-np.log(10000.0) / half))
         self.register_buffer('step_emb', torch.tensor(np.concatenate([np.sin(i[:, None] * fr[None]), np.cos(i[:, None] * fr[None])], 1), dtype=torch.float32))
         self.register_buffer('mask', torch.tensor(np.tril(np.ones((L, L)), -1).astype(np.float32)))   # [i,j]=1 当 j<i
 
@@ -96,7 +97,10 @@ class ARModel(nn.Module):
         feat = torch.cat([e, xr[..., None], valid[..., None]], -1)
         pref = (self.mask[None, :, :, None] * feat[:, None, :, :]).reshape(B, L, L * (EMB + 2))
         parts = [cond[:, None, :].expand(B, L, COND_DIM), pref, self.step_emb[None].expand(B, L, STEP_EMB), refx, refok]
-        return self.mlp(torch.cat(parts, -1).reshape(B * L, -1)).reshape(B, L, V)
+        h = torch.cat(parts, -1).reshape(B * L, -1)
+        h = nn.functional.dropout(nn.functional.silu(self.mlp[0](h)), self.p, self.training)
+        h = nn.functional.dropout(nn.functional.silu(self.mlp[2](h)), self.p, self.training)
+        return self.mlp[4](h).reshape(B, L, V)
 
 
 def build_ar_data(n_ref=N_REF):
@@ -163,7 +167,7 @@ def train_ar(steps=30000, B=48, lr=1e-3, hidden=512, seed=0, out=None, log_every
 def load_ar(path=None, use_ema=True):
     path = path or os.path.join(dc.W, 'tmp', 'ar_model.pt')
     ck = torch.load(path, map_location='cpu', weights_only=False)
-    m = ARModel(ck['hidden'], ck.get('n_ref', N_REF)); m.load_state_dict(ck['ema'] if use_ema else ck['state']); m.eval(); return m, ck
+    m = ARModel(ck['hidden'], ck.get('n_ref', N_REF), ck.get('dropout', 0.0)); m.load_state_dict(ck['ema'] if use_ema else ck['state']); m.eval(); return m, ck
 
 
 def sample_chunk_ar(model, cond, ctx_x, ctx_ok, ref_x, ref_ok, m, rng, temp=1.0):
@@ -195,3 +199,104 @@ def sample_chart_ar(model, b, t, style, rng, temp=1.0):
         xs, toks = sample_chunk_ar(model, cond, ctx_x, ctx_ok, ref_x, ref_ok, m, rng, temp); out[s:s + m] = xs
         fam += np.bincount(token_family(toks), minlength=5)
     return out, {k: fam[i] / n for i, k in enumerate(['ctx', 'lag', 'ref', 'rel', 'new'])}
+
+
+# ============ v5: 防过拟合重训 (镜像增强 + dropout + 权重衰减 + 按验证集选检查点) ============
+def split3(songs):
+    """曲级三分: 测试 = seed42 前 20% (与 diff_core.split_songs 完全一致); 其余里按 seed7 取 15% 作验证, 剩下为训练"""
+    songs = sorted(set(songs)); rng = np.random.RandomState(42); rng.shuffle(songs)
+    k = max(1, len(songs) // 5); te = set(songs[:k]); rest = songs[k:]
+    r2 = np.random.RandomState(7); r2.shuffle(rest); kv = max(1, int(len(rest) * 0.15))
+    return set(rest[kv:]), set(rest[:kv]), te
+
+
+def build_chunks(parts=('train',), mirror=False, cache=None):
+    """曲级三分后取块。mirror=True 时每张谱加一份左右镜像 (x→-x, 同拍内重新升序, 节奏不变)。曲风归一化沿用 diff_chunks.npz。"""
+    W = dc.W
+    if cache and os.path.exists(cache):
+        z = np.load(cache, allow_pickle=True)
+        return tuple(z[q] for q in ['X', 'Cd', 'Vd', 'Y', 'RX', 'RK', 'mu', 'sd']) + (z['style_table'],)
+    z = np.load(os.path.join(W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
+    charts = dc.load_charts(os.path.join(W, 'step3_notes_dedup.csv'))
+    for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
+    trc, va, te = split3([c['file'] for c in charts]); part = dict(train=trc, val=va, test=te)
+    X, Cd, Vd, Y, RX, RK, style_table = [], [], [], [], [], [], []
+    for c in charts:
+        for p_ in parts:
+            if c['file'] not in part[p_]: continue
+            style_table.append((c['file'], c['diff'], song_traits(c['x'], c['b'], c['t']).tolist()))
+            variants = [(c['x'], c['b'], c['t'])] + ([dc.order(-c['x'], c['b'], c['t'])] if mirror else [])
+            for xv, bv, tv in variants:
+                RF = rhythm_feats(bv, tv); CF = ctx_feats(xv, bv, tv); st = (song_traits(xv, bv, tv) - mu) / sd
+                refs = rhythm_refs(bv, tv); n = len(xv)
+                for s in range(0, n, L // 2):
+                    m = min(L, n - s); xx = np.zeros(L, np.float32); vv = np.zeros(L, np.float32); xx[:m] = xv[s:s + m] / 8.0; vv[:m] = 1.0
+                    cond = chunk_cond(xv, bv, tv, RF, CF, s, st); ctx_x, ctx_ok = ctx_from_cond(cond)
+                    rx = np.zeros((L, N_REF), np.float32); rk = np.zeros((L, N_REF), np.float32)
+                    for i in range(m):
+                        for j in range(N_REF):
+                            k = refs[s + i, j]
+                            if k >= 0: rx[i, j] = xv[k] / 8.0; rk[i, j] = 1.0
+                    X.append(xx); Vd.append(vv); Cd.append(cond); RX.append(rx); RK.append(rk)
+                    Y.append(encode_chunk(xv[s:s + m], ctx_x, ctx_ok, rx * 8.0, rk > 0.5))
+    out = (np.array(X), np.array(Cd), np.array(Vd), np.array(Y), np.array(RX), np.array(RK), mu, sd, style_table)
+    if cache:
+        np.savez(cache, X=out[0], Cd=out[1], Vd=out[2], Y=out[3], RX=out[4], RK=out[5], mu=mu, sd=sd, style_table=np.array(style_table, dtype=object))
+    return out
+
+
+def eval_chunks(model, D, batch=256):
+    """块上的 teacher-forced 指标 (传入的权重, 通常用 EMA): CE / token top-1 (全部有效步) / 块内同押的位置 ±1 命中"""
+    X, Cd, Vd, Y, RX, RK = (np.asarray(a) for a in D[:6]); N = len(X); model.eval()
+    ce = hit = tot = mt = mh = 0.0
+    with torch.no_grad():
+        for s in range(0, N, batch):
+            x0 = torch.from_numpy(X[s:s + batch]); v = torch.from_numpy(Vd[s:s + batch]); y = torch.from_numpy(Y[s:s + batch])
+            lg = model(torch.from_numpy(Cd[s:s + batch]), y, x0 * v, v, torch.from_numpy(RX[s:s + batch]), torch.from_numpy(RK[s:s + batch]))
+            vv = (v.reshape(-1) > 0).numpy(); yn = y.numpy()
+            ce += float((nn.functional.cross_entropy(lg.reshape(-1, V), y.clamp(min=0).reshape(-1), reduction='none') * torch.from_numpy(vv)).sum())
+            pred = lg.argmax(-1).numpy(); hit += float(((pred == yn) & vv.reshape(pred.shape)).sum()); tot += float(vv.sum())
+            sb = Cd[s:s + batch][:, :L * 8].reshape(-1, L, 8)[:, :, 5] > 0.5
+            for bi in range(len(pred)):
+                ctx_x, _ = ctx_from_cond(Cd[s + bi])
+                for i in range(1, L):
+                    if vv.reshape(pred.shape)[bi, i] and sb[bi, i]:
+                        mt += 1
+                        try: mh += int(abs(resolve(i, int(pred[bi, i]), X[s + bi, :i] * 8.0, ctx_x, RX[s + bi] * 8.0) - X[s + bi, i] * 8.0) <= 1)
+                        except Exception: pass
+    return dict(ce=ce / max(tot, 1), top1=hit / max(tot, 1), mate=mh / max(mt, 1), n=int(tot), nm=int(mt))
+
+
+def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, mirror=True, hidden=512, seed=0,
+                 out=None, eval_every=1000, log_every=250):
+    """v5 训练: 镜像增强 + dropout + AdamW 权重衰减; 每 eval_every 步在验证曲的块上评估 EMA 权重, 只存验证 CE 最低的检查点。"""
+    torch.set_num_threads(2); torch.manual_seed(seed); np.random.seed(seed)
+    out = out or os.path.join(dc.W, 'models', 'ar_v5.pt')
+    Dtr = build_chunks(('train',), mirror, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_v5_train{int(mirror)}.npz'))
+    Dva = build_chunks(('val',), False, cache=os.path.join(dc.W, 'tmp', 'ar_chunks_v5_val.npz'))
+    print(f"训练块 {len(Dtr[0])} (镜像={mirror}), 验证块 {len(Dva[0])}, 训练曲风表 {len(Dtr[8])}; dropout {dropout}, wd {wd}", flush=True)
+    Xt, Ct, Vt, Yt, RXt, RKt = (torch.from_numpy(a) for a in Dtr[:6]); N = len(Xt)
+    model = ARModel(hidden, N_REF, dropout); ema = ARModel(hidden, N_REF, dropout); ema.load_state_dict(model.state_dict())
+    for p in ema.parameters(): p.requires_grad_(False)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd); lossf = nn.CrossEntropyLoss()
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min)
+    best = (float('inf'), 0); t0 = time.time(); run = acc = 0.0; last = (float('nan'), float('nan')); ev = dict(ce=float('nan'), top1=float('nan'), mate=float('nan'))
+    for step in range(1, steps + 1):
+        idx = torch.from_numpy(np.random.randint(0, N, B)); y = Yt[idx]; valid = (y >= 0).float(); xr = Xt[idx] * valid
+        logits = model(Ct[idx], y, xr, valid, RXt[idx], RKt[idx])
+        loss = lossf(logits.reshape(-1, V), y.clamp(min=0).reshape(-1))
+        opt.zero_grad(); loss.backward(); opt.step(); sched.step()
+        with torch.no_grad():
+            for pe, pm in zip(ema.parameters(), model.parameters()): pe.mul_(0.999).add_(pm, alpha=0.001)
+        run += loss.item(); acc += float(((logits.argmax(-1) == y) & (y >= 0)).sum()) / max(float(valid.sum()), 1)
+        if step % log_every == 0:
+            last = (run / log_every, acc / log_every); print(f"step {step} 训练 CE {last[0]:.3f} top1 {last[1]:.3f}  {(time.time()-t0)/step*1000:.0f} ms/step", flush=True); run = acc = 0.0
+        if step % eval_every == 0 or step == steps:
+            ev = eval_chunks(ema, Dva)
+            print(f"  >> step {step} 验证 (EMA): CE {ev['ce']:.3f}  top1 {ev['top1']:.3f}  同押位置±1 {ev['mate']:.3f}   | 训练 CE {last[0]:.3f} top1 {last[1]:.3f}", flush=True)
+            ck = dict(state=model.state_dict(), ema=ema.state_dict(), hidden=hidden, n_ref=N_REF, dropout=dropout, step=step, val=ev,
+                      mu=Dtr[6], sd=Dtr[7], style_table=Dtr[8], mirror=mirror)
+            if ev['ce'] < best[0]: best = (ev['ce'], step); torch.save(ck, out)
+    torch.save(ck, out + '.last.pt')
+    print(f"最佳验证 CE {best[0]:.3f} @ step {best[1]} → {out}; 末步另存 {out}.last.pt; 用时 {time.time()-t0:.0f}s", flush=True)
+    return out

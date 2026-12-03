@@ -37,7 +37,8 @@ DRAG0 = np.zeros(ac.V, int); DRAG1 = np.ones(ac.V, int)
 
 
 def load(ckpt=None):
-    p = ckpt or CKPT_PATH
+    """默认 models/ar_v3.pt; 环境变量 AR_MODEL 或 ckpt 可指定别的检查点 (如 models/ar_v5.pt)。"""
+    p = ckpt or os.environ.get('AR_MODEL') or CKPT_PATH
     if not os.path.exists(p): p = os.path.join(dc.W, 'tmp', 'ar_v3.pt')
     return ac.load_ar(p)
 
