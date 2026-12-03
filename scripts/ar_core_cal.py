@@ -19,7 +19,7 @@ EDGES = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 16.001])
 NB = len(EDGES) - 1
 CELL = ac.new_x(np.arange(ac.N_NEW))
 N_BUCKET, N_STATE = 4, 12
-RATIO_PATH = os.path.join(dc.W, 'models', 'v3c_ratio.npy')
+RATIO_PATH = os.path.join(dc.W, 'models', 'v3s_bundle.npz')
 CKPT_PATH = os.path.join(dc.W, 'models', 'ar_v3.pt')
 
 
