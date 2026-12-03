@@ -30,8 +30,10 @@ def drag_bands(charts=None):
 
 
 def real_ref():
-    """返回 (逐曲真谱指标表, 各性状 min/p2.5/p97.5/max)"""
-    R = pd.read_json(os.path.join(W, 'tmp', 'zc24a_real.json'))
+    """返回 (逐曲真谱指标表, 各性状 min/p2.5/p97.5/max)。真谱参照表优先读 models/feel_real.json (已入库), tmp 里那份只是工作副本"""
+    ref = os.path.join(W, 'models', 'feel_real.json')
+    if not os.path.exists(ref): ref = os.path.join(W, 'tmp', 'zc24a_real.json')
+    R = pd.read_json(ref)
     R['file'] = R['key'].apply(lambda k: k[1]); R['diff'] = R['key'].apply(lambda k: k[0])
     for c in RANGE_TRAITS: R[c] = pd.to_numeric(R[c], errors='coerce').astype(float)
     charts = load_charts(CSV)
