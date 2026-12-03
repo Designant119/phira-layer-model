@@ -22,8 +22,10 @@ from feel_metrics import order, song_traits, TNAMES
 NB = acc.NB; B, S = acc.N_BUCKET, acc.N_STATE
 WIN = 32; WNAMES = ['dxmed', 'reuse8', 'meanabs', 'dsame']
 #            名称            用状态  用曲风桶  4小节曲风抖动
-CONFIGS = [('global', False, False, False), ('state', True, False, False), ('bucket', False, True, False),
-           ('state+bucket', True, True, False), ('state+bucket+jitter', True, True, True)]
+#            名称                    用状态  用曲风桶  4小节曲风抖动  连续drag不校准
+CONFIGS = [('global', False, False, False, False), ('state', True, False, False, False), ('bucket', False, True, False, False),
+           ('state+bucket', True, True, False, False), ('state+bucket+jitter', True, True, True, False),
+           ('state+bucket-nodrag', True, True, False, True)]     # nodrag: 连续 drag 一类 token 不校准 (保住模型自己按曲风调的 drag 黏度)
 
 
 def label_chart(x, b, t):
@@ -114,9 +116,11 @@ def win_summary(xs_list, cs):
     return np.nanmedian(np.array([s[0] for s in st]), 0), np.nanmedian(np.array([s[1] for s in st]), 0)
 
 
-def violations(sr, cr, gate, ks):
+def violations(sr, cr, gate, ks, sdr=None):
     v = [f'{n}std' for i, n in enumerate(WNAMES) if not 0.8 <= sr[i] <= 1.2]
     v += [f'{n}corr' for i, n in ((0, 'dxmed'), (1, 'reuse8'), (3, 'dsame')) if not 0.5 <= cr[i] <= 1.5]   # cr 的列是 dxmed/reuse8/meanabs/dsame
+    if sdr is not None:   # 跨曲离散: drag 两项的逐曲差异不能被校准压平 (v6 起列为硬指标: 比值 0.7–1.5)
+        v += [f'{n}Spread' for n in ('dsame', 'dstep') if not 0.7 <= sdr[n] <= 1.5]
     if gate < 0.95: v.append('gate')
     return v
 
@@ -155,14 +159,20 @@ def main():
     items0 = [gen(k, 1000 * k + s, None) for k in range(len(bench)) for s in range(rs)]
     Hm0 = model_hist(items0); print(f"未校准参照生成完毕 用时 {time.time()-t0:.0f}s", flush=True)
     results = []
-    for name, use_state, use_bucket, jitter in CONFIGS:
+    for name, use_state, use_bucket, jitter, nodrag in CONFIGS:
         if a.configs and name not in a.configs.split(','): continue
-        R1 = np.clip(fit_ratio(Hr, Hm0, use_state, use_bucket), 0.25, 4.0); calib1 = acc.Calib(R1, cw, drag_bit=DRAG)
+        R1 = np.clip(fit_ratio(Hr, Hm0, use_state, use_bucket), 0.25, 4.0)
+        if nodrag: R1[:, :, :, 1, :] = 1.0
+        calib1 = acc.Calib(R1, cw, drag_bit=DRAG)
         items1 = [gen(k, 1000 * k + s, calib1, jitter) for k in range(len(bench)) for s in range(rs)]
-        R2 = np.clip(R1 * fit_ratio(Hr, model_hist(items1), use_state, use_bucket), 0.25, 4.0); calib2 = acc.Calib(R2, cw, drag_bit=DRAG)
+        R2 = np.clip(R1 * fit_ratio(Hr, model_hist(items1), use_state, use_bucket), 0.25, 4.0)
+        if nodrag: R2[:, :, :, 1, :] = 1.0
+        calib2 = acc.Calib(R2, cw, drag_bit=DRAG)
         finals = [gen(k, 1000 * k, calib2, jitter) for k in range(len(bench))]
         results.append((name, use_state, use_bucket, jitter, R2, finals))
         print(f"[{name}] 两轮估表 + 终版生成完毕 用时 {time.time()-t0:.0f}s", flush=True)
+
+    real_drag = {k: float(np.nanstd([M.drag_cols(c['x'], c['b'], c['t'])[k] for c in bench])) for k in ('dsame', 'dstep')}   # 真谱 drag 两项的跨曲离散 (bench 曲)
 
     def evaluate(name, finals):
         xs = [f[0] for f in finals]; std, cor = win_summary(xs, bench); mets = []
@@ -171,10 +181,11 @@ def main():
         g = lambda k: np.array([mm[k] for mm in mets], float)
         ks = {k: float(ks_2samp(g(k), R[k].dropna().values).statistic) for k in ('dxmed', 'reuse8', 'lag1')}
         sdr = {k: float(np.nanstd(g(k)) / np.nanstd(R[k].values)) for k in ('dxmed', 'reuse8', 'lag1')}
+        sdr.update({k: float(np.nanstd(g(k)) / real_drag[k]) for k in ('dsame', 'dstep')})
         gate = float(np.mean([mm['j']['gates']['new_pass'] for mm in mets]))
         sr = std / real_std; cr = cor / real_cor
         return dict(gate=gate, sr=sr, cr=cr, ks=ks, sdr=sdr, med={k: float(np.nanmedian(g(k))) for k in ('dxmed', 'reuse8', 'lag1', 'dsame', 'dstep', 'near', 'meanabs')},
-                    viol=violations(sr, cr, gate, ks), mets=mets)
+                    viol=violations(sr, cr, gate, ks, sdr), mets=mets)
 
     ev0 = evaluate('raw', items0[::max(1, a.round_seeds)])
     evs = [(n, evaluate(n, f)) for (n, us, ub, jt, R2, f) in results]
@@ -185,11 +196,11 @@ def main():
         print(f"{n:22s} {e['gate']:5.2f} | " + " ".join(f"{v:5.2f}" for v in e['sr']) + f" ({'/'.join(WNAMES)}) | "
               + " ".join(f"{e['cr'][i]:5.2f}" for i in (0, 1, 3)) + " (dxmed/reuse8/dsame) | "
               + " ".join(f"{e['med'][k]:.2f}" for k in ('dxmed', 'reuse8', 'lag1', 'dsame', 'dstep')) + f" | " + " ".join(f"{e['ks'][k]:.2f}" for k in ('dxmed', 'reuse8', 'lag1')))
-    print("跨曲标准差之比 (生成/真谱): " + " | ".join(f"{n} " + " ".join(f"{k}:{e['sdr'][k]:.2f}" for k in ('dxmed', 'reuse8', 'lag1')) for n, e in rows))
-    print("\n违规清单 (硬: std/相关/新门; KS 另列):")
+    print("跨曲标准差之比 (生成/真谱): " + " | ".join(f"{n} " + " ".join(f"{k}:{e['sdr'][k]:.2f}" for k in ('dxmed', 'reuse8', 'lag1', 'dsame', 'dstep')) for n, e in rows))
+    print("\n违规清单 (硬: 曲内std / 相邻相关 / drag 两项跨曲离散 / 新门; KS 另列):")
     for n, e in rows: print(f"  {n:22s} {e['viol']}  KS>0.2: {[k for k, v in e['ks'].items() if v > 0.2]}")
-    def badness(e):   # 选型用: 违规数 → 新门 → 离 1 的距离 (nan 记 3)
-        d = np.abs(np.log(e['sr'])).tolist() + [0.0 if np.isfinite(v) else 3.0 for v in np.abs(np.log(e['cr'][[0, 1, 3]]))]
+    def badness(e):   # 选型用: 违规数 → 新门 → 离 1 的距离 (每项最多记 1; nan / 负相关记 1)
+        d = [min(v, 1.0) if np.isfinite(v) else 1.0 for v in np.abs(np.log(e['sr']))] + [min(v, 1.0) if np.isfinite(v) else 1.0 for v in np.abs(np.log(e['cr'][[0, 1, 3]]))]
         return (len(e['viol']), -e['gate'], float(np.nanmean(d)) if np.isfinite(d).any() else 3.0)
     order_ = sorted(evs, key=lambda ne: badness(ne[1]))
     best_name, best_ev = order_[0]; best = [r for r in results if r[0] == best_name][0]

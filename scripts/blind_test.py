@@ -24,8 +24,10 @@ from feel_metrics import TNAMES
 DEFAULT_VARIANTS = 'real:1,none:1,rules:2,v3s:3,v5b:3,v5j:2'
 TOKEN = {          # 版本名: (权重, 校准表, 是否加 4 小节曲风抖动)
     'v3s': ('ar_v3.pt', 'v3s_bundle.npz', False), 'v5b': ('ar_v5b.pt', 'v5bs_bundle.npz', False),
-    'v5j': ('ar_v5.pt', 'v5s_bundle.npz', True), 'v6': ('ar_v6.pt', 'v6s_bundle.npz', False)}
-LABEL = dict(real='真谱', none='随机散点', rules='旧规则版', v3s='v3 + v3s', v5b='v5b + v5bs', v5j='v5 + 曲风抖动', v6='v6 + v6s')
+    'v5j': ('ar_v5.pt', 'v5s_bundle.npz', True),
+    'v6': ('ar_v6.pt', 'v6sb_nodrag.npz', False),        # v6, 8 桶表, 连续 drag 不校准: 逐曲 drag 跟踪最强 (同列率相关 0.68), 45 首门 0.911
+    'v6b': ('ar_v6.pt', 'v6sb_bundle.npz', False)}       # v6, 8 桶表全校准: 逐曲 drag 被压平 (0.49 / 0.22), 45 首门 0.933
+LABEL = dict(real='真谱', none='随机散点', rules='旧规则版', v3s='v3 + v3s', v5b='v5b + v5bs', v5j='v5 + 曲风抖动', v6='v6 (drag 不校准)', v6b='v6 (8 桶全校准)')
 COL = ['#26C6F0', '#F5C242', '#7FE0C8', '#FD2871']
 STATS = ['near', 'reuse8', 'dsame', 'dxmed', 'dstep']
 
