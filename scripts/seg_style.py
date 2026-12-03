@@ -86,10 +86,11 @@ def fit_ratio(Hr, Hm, use_state, use_bucket, kappa=40.0):
 
 def jitter_seq(b, z_song, seed, rho=0.2, sigma=0.5, section_beats=16.0):
     """对照臂: 4 小节一段的曲风抖动 (标准化空间), 相邻段相关 rho"""
+    z = np.asarray(z_song).reshape(-1); dim = len(z)   # v6 起 8 维, 不再写死 6
     k = np.floor((b - b[0]) / section_beats).astype(int); K = int(k.max()) + 1
-    rs = np.random.RandomState(seed); d = np.zeros((K, 6))
-    for j in range(1, K): d[j] = rho * d[j - 1] + np.sqrt(1 - rho ** 2) * sigma * rs.randn(6)
-    return np.asarray(z_song)[None, :] + d[k]
+    rs = np.random.RandomState(seed); d = np.zeros((K, dim))
+    for j in range(1, K): d[j] = rho * d[j - 1] + np.sqrt(1 - rho ** 2) * sigma * rs.randn(dim)
+    return z[None, :] + d[k]
 
 
 def win_stats(x, b, t, w=WIN):
