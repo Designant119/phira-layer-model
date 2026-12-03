@@ -19,8 +19,10 @@ EDGES = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 16.001])
 NB = len(EDGES) - 1
 CELL = ac.new_x(np.arange(ac.N_NEW))
 N_BUCKET, N_STATE = 4, 12
-RATIO_PATH = os.path.join(dc.W, 'models', 'v3s_bundle.npz')
-CKPT_PATH = os.path.join(dc.W, 'models', 'ar_v3.pt')
+# 生产默认 (2026-12-04): v5b (镜像增强 + dropout 0.4, 验证集选型) + 按状态×曲风桶分表的校准表; 45 首新门 0.978。
+# 旧版: models/ar_v3.pt + models/v3s_bundle.npz (v3 过拟合, 测试块 CE 4.85); 首版: v3 + models/v3c_ratio.npy (全局表)
+RATIO_PATH = os.path.join(dc.W, 'models', 'v5bs_bundle.npz')
+CKPT_PATH = os.path.join(dc.W, 'models', 'ar_v5b.pt')
 
 
 def fam_of_tokens():
@@ -97,7 +99,7 @@ class Calib:
 
 
 def load_calib(path=None):
-    """默认读 models/v3c_ratio.npy (旧全局表); 环境变量 AR_CALIB 或 path 指定 .npz (分表 bundle)"""
+    """默认读 RATIO_PATH (生产表); 环境变量 AR_CALIB 或 path 可指定别的表 (.npy = 旧全局表, .npz = 分表 bundle)"""
     p = path or os.environ.get('AR_CALIB') or RATIO_PATH
     if not os.path.exists(p): p = os.path.join(dc.W, 'tmp', 'eval', 'v3c_ratio.npy')
     if not os.path.exists(p): return None

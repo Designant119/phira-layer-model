@@ -233,7 +233,7 @@ def draw_preview(out, path):
 
 
 def run_token(a, df):
-    """v3 自回归 token 引擎 + 分布校准，按新门选候选。"""
+    """token 自回归引擎 (默认 v5b, 见 ar_core_cal.CKPT_PATH) + 分表校准, 按新门选候选。"""
     import importlib
     acc = importlib.import_module("ar_core_cal")
     import feel_eval_lib as E
@@ -241,7 +241,7 @@ def run_token(a, df):
     R, bands, charts = E.real_ref(); pooled = E.pooled_train(charts)
     b = df["beat"].values.astype(float); t = df["t"].values.astype(int)
     rng = np.random.RandomState(a.seed); cands = []
-    print(f"节奏: {len(df)} note, 共 {df['beat'].nunique()} 个时刻（引擎 token/v3+校准）", flush=True)
+    print(f"节奏: {len(df)} note, 共 {df['beat'].nunique()} 个时刻（引擎 token: {os.path.basename(acc.CKPT_PATH)} + {os.path.basename(acc.RATIO_PATH) if calib is not None else '无校准'}）", flush=True)
     for s in range(a.tries):
         st = styles[rng.randint(len(styles))][2]
         x = acc.sample_chart_cal(m, ck, b, t, st, a.seed * 100 + s, calib)
