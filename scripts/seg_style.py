@@ -169,7 +169,7 @@ def main():
         return dict(gate=gate, sr=sr, cr=cr, ks=ks, sdr=sdr, med={k: float(np.nanmedian(g(k))) for k in ('dxmed', 'reuse8', 'lag1', 'dsame', 'dstep', 'near', 'meanabs')},
                     viol=violations(sr, cr, gate, ks), mets=mets)
 
-    ev0 = evaluate('raw', [it for it in items0[:len(bench)]])
+    ev0 = evaluate('raw', items0[::max(1, a.round_seeds)])
     evs = [(n, evaluate(n, f)) for (n, us, ub, jt, R2, f) in results]
     print(f"\n== 消融 ({len(bench)} 首, 窗口 32 note; 比值 = 生成 / 真谱, 验收: std 比值 0.8–1.2, 相邻相关比值 0.5–1.5, 新门 >= 0.95) ==")
     print(f"{'配置':22s} {'新门':>5s} | {'曲内std比值 ' + '/'.join(WNAMES):38s} | {'相邻相关比值 dxmed/reuse8/dsame':28s} | {'中位 dxmed/reuse8/lag1/dsame/dstep':36s} | KS dx/reuse/lag1")
