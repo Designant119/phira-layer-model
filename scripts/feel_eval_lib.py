@@ -75,7 +75,7 @@ def judge(m, bands):
         D = drag_bands(); le = lambda v, hi: bool(np.isnan(v) or v <= hi + 1e-9)
         g['dsame_ok'] = le(m['dsame'], D['dsame'][4]); g['dtight_ok'] = le(m['dtight'], D['dtight'][4]); g['dmax_ok'] = le(m['dmax'], D['dmax'][4])
         hard2 = [c for c in NEW_TRAITS if not np.isnan(m[c]) and not (bands[c][0] - 1e-9 <= m[c] <= bands[c][3] + 1e-9)]
-        g['ovl_ok'] = bool(m.get('ovl', 0.0) <= 2.0)          # 同拍重叠 (两条 note 叠在一起): 真谱 ≈ 0, 全库只有零星几对; 超过 2 对/千 note 记违规
+        g['ovl_ok'] = bool(m.get('ovl_n', 0) <= 2)           # 同拍重叠 (两条 note 叠在一起): 真谱单谱最多 2 对 (全库共 7 对), 超过即违规
         if not g['ovl_ok']: hard2.append('ovl')
         g['near_soft'] = bool(m['near'] >= 0.10); g['lag2_soft'] = bool(m['lag2'] >= 0.07)
         g['new_pass'] = bool(g['dsame_ok'] and g['dtight_ok'] and g['dmax_ok'] and g['ovl_ok'] and not hard2)

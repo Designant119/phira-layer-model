@@ -137,6 +137,7 @@ def chart_metrics(x, b, t, pooled):
     f = nz & (dt <= 0.25); out['fast3'] = float((adx[f] > 3).mean()) if f.any() else np.nan
     out['tight'] = float((adx[z] < 1.5).mean()) if z.any() else np.nan; out['chord'] = float(z.mean())
     out['ovl'] = float((z & (adx < 0.75)).sum()) / n * 1000     # 同拍且间距 < 0.75 格的对数 / 千 note: 两条 note 叠在一起。真谱 ≈ 0 (全库 70224 对里 7 对)
+    out['ovl_n'] = int((z & (adx < 0.75)).sum())                # 同上的绝对对数 (门槛用绝对数, 短谱里偶然 1 对不算违规)
     out['tv1'] = tv(ngram(s, 1), pooled['d1']); out['tv2'] = tv(ngram(s, 2), pooled['d2'])
     out['dxmed'] = float(np.median(adx[nz])) if nz.any() else np.nan
     out['meanabs'] = float(np.abs(x).mean()); out['center'] = float((np.abs(x) < 0.5).mean())
