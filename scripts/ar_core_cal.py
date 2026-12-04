@@ -173,6 +173,11 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                     p[np.abs(xt) > 7.9] = 0.0      # 场地边界: 真谱 |x| <= 7.79; 「先例+偏移」「相对移动」会把位置推出 ±8, 这里屏蔽
                     if calib is not None:
                         p = p * calib.mult(ls.index(), bk, DRAG1 if (g >= 1 and t[g] == 1 and t[g - 1] == 1) else DRAG0, bin_of(np.abs(xt - prev)))
+                    # 同拍不重叠: 真谱 (去重后) 同拍相邻 note 的间距 >= 0.75 格 (全库 70224 对里只有 7 对例外)。模型会以 3–5% 的概率
+                    # 把同押照抄到本拍已有的位置上 (两条 note 叠在同一处), 这里屏蔽所有落在本拍已有 note ±0.75 格内的 token。
+                    if g >= 1 and abs(b[g] - b[g - 1]) <= 1e-9:
+                        same = [xs[q] for q in range(i) if abs(b[s + q] - b[g]) <= 1e-9] + [out[j] for j in range(max(0, s - 4), s) if abs(b[j] - b[g]) <= 1e-9]
+                        if same: p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < 0.75] = 0.0
                 p /= p.sum(); tok = int(rng.choice(ac.V, p=p))
                 toks[i] = tok; xs[i] = ac.resolve(i, tok, xs, ctx_x, ref_x); fam[g] = ac.token_family(tok)
                 if ls is not None and g >= 1: ls.push(out[g - 1], xs[i], bool(abs(b[g] - b[g - 1]) <= 1e-9))

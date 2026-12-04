@@ -275,8 +275,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--model", default=os.path.join(HERE, "tmp", "mlp_prevgroup_best.pt"),
                     help="权重路径（99/103 维自动适配）")
-    ap.add_argument("--engine", choices=["mlp", "token"], default="mlp",
-                    help="mlp=旧 103 维模型+三条手写规则；token=v3 自回归+分布校准（推荐）")
+    ap.add_argument("--engine", choices=["token", "mlp"], default="token",
+                    help="token=自回归 token 模型 + 分表校准 (生产版, 默认); mlp=旧 103 维模型 + 三条手写规则 (会黏, 只留作对照)")
     a = ap.parse_args()
 
     df = parse_rhythm(a.rhythm)
