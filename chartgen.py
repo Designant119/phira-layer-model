@@ -242,6 +242,25 @@ def rhythm_gap_filter(df, gap_ms, bpm):
     return df[kp].reset_index(drop=True), int((~kp).sum())
 
 
+def tapgap_filter(df, gap_ms, bpm):
+    """「Tap 后面紧跟 Tap 或 Hold, 至少隔 gap_ms」—— 只管 Tap→Tap 和 Tap→Hold, 不管 drag / flick。
+    规则 (按时间顺序逐条扫描):
+      - 多押拍 (同一拍多于一条 note) 整组保留, 从不过滤;
+      - 单 note 拍上的 Tap 或 Hold, 若它前面最近一条【保留下来】的 note (不同拍) 是 Tap, 且间隔 < gap_ms, 丢掉这一条;
+      - Drag / Flick 永远不丢, 也不算作「前面那条 Tap」;
+      - 丢掉一条后, 后面的 note 接着和更早那条保留的 Tap 比 (连锁)。
+    真谱 85% 的相邻 Tap→Tap/Hold 不足 230ms (387 张谱只有 1 张满足), 所以只作可选项。"""
+    msb = 60000.0 / bpm; beats = df["beat"].values; tc = df["t"].values
+    cnt = pd.Series(beats).value_counts(); keep = np.ones(len(df), bool)
+    prev_t = None; prev_is_tap = False
+    for i in range(len(df)):
+        tim = beats[i] * msb; single = cnt[beats[i]] == 1
+        if single and tc[i] in (0, 2) and prev_is_tap and tim > prev_t and tim - prev_t < gap_ms - 1e-9:
+            keep[i] = False; continue                      # 丢掉: 不更新「前一条」
+        prev_t = tim; prev_is_tap = (tc[i] == 0)
+    return df[keep].reset_index(drop=True), int((~keep).sum())
+
+
 def run_token(a, df):
     """token 自回归引擎 (默认 v5b, 见 ar_core_cal.CKPT_PATH) + 分表校准, 按新门选候选。"""
     import importlib
@@ -251,10 +270,11 @@ def run_token(a, df):
     R, bands, charts = E.real_ref(); pooled = E.pooled_train(charts)
     b = df["beat"].values.astype(float); t = df["t"].values.astype(int)
     msb = (60000.0 / a.bpm) if a.bpm > 0 else None            # 每拍毫秒数, 只有开了时间类约束才需要
-    kw = dict(min_repeat_ms=a.min_repeat_ms, ms_per_beat=msb)
+    kw = dict(min_repeat_ms=a.min_repeat_ms, min_tapgap_ms=a.min_tapgap_samecol_ms, ms_per_beat=msb)
     rng = np.random.RandomState(a.seed); cands = []
     print(f"节奏: {len(df)} note, 共 {df['beat'].nunique()} 个时刻（引擎 token: {os.path.basename(acc.CKPT_PATH)} + {os.path.basename(acc.RATIO_PATH) if calib is not None else '无校准'}）"
-          + (f"；相邻拍 >= {a.min_gap_ms:.0f} ms" if a.min_gap_ms > 0 else "") + (f"；同位置重复 >= {a.min_repeat_ms:.0f} ms" if a.min_repeat_ms > 0 else ""), flush=True)
+          + (f"；相邻拍 >= {a.min_gap_ms:.0f} ms" if a.min_gap_ms > 0 else "") + (f"；同位置重复 >= {a.min_repeat_ms:.0f} ms" if a.min_repeat_ms > 0 else "")
+          + (f"；同列 Tap→Tap/Hold >= {a.min_tapgap_samecol_ms:.0f} ms" if a.min_tapgap_samecol_ms > 0 else ""), flush=True)
     for s in range(a.tries):
         st = styles[rng.randint(len(styles))][2]
         x = acc.sample_chart_cal(m, ck, b, t, st, a.seed * 100 + s, calib, **kw)
@@ -263,10 +283,10 @@ def run_token(a, df):
         cands.append((ok, x, mm))
         print(f"  候选 {s}: 新门 {'过' if ok else '没过'} | |dx| {mm['dxmed']:.2f} 同列率 {mm['dsame']:.2f} 近列率 {mm['dtight']:.2f}", flush=True)
     oks = [c for c in cands if c[0]]
-    if a.min_repeat_ms > 0:
-        # 同位置重复约束是用户取向, 与真谱统计相悖 (真谱 22% 的同位置重复不足 230ms): 新门不适用, 直接取第一个候选
+    if a.min_repeat_ms > 0 or a.min_tapgap_samecol_ms > 0:
+        # 解码期的时间约束是用户取向, 与真谱统计相悖: 新门不适用, 直接取第一个候选
         pick = cands[0]
-        print("注意: --min-repeat-ms 已开, 新门按真谱统计设定、在此不适用, 取第一个候选")
+        print("注意: 解码期时间约束已开 (--min-repeat-ms / --min-tapgap-samecol-ms), 新门按真谱统计设定、在此不适用, 取第一个候选")
     else:
         pick = oks[0] if oks else max(cands, key=lambda c: c[2]["dxmed"])
     x, mm = pick[1], pick[2]
@@ -290,6 +310,12 @@ def main():
     ap.add_argument("--min-repeat-ms", type=float, default=0.0,
                     help="可选：同一位置（±0.75 格）上两条 note 的击打时刻至少隔这么多毫秒（解码时屏蔽落进这个范围的 token）。需要 BPM；默认关")
     ap.add_argument("--bpm", type=float, default=0.0, help="曲子 BPM（上面两个时间约束要用；不填则读节奏 csv 的 bpm 列）")
+    ap.add_argument("--min-tapgap-ms", type=float, default=0.0,
+                    help="可选：Tap 后面紧跟的 Tap / Hold 至少隔这么多毫秒（只管 Tap→Tap、Tap→Hold，不管 drag / flick）。"
+                         "节奏过滤: 单 note 拍上太近的那条 Tap/Hold 丢掉，多押拍整组保留。真谱 85%% 的这类对不足 230ms，开了会丢很多 tap；默认关")
+    ap.add_argument("--min-tapgap-samecol-ms", type=float, default=0.0,
+                    help="可选：同列的 Tap→Tap/Hold 至少隔这么多毫秒。不丢 note，解码时把太近的那条 Tap/Hold 挪出这一列（±0.75 格）。"
+                         "真谱同列的这类对 76%% 不足 230ms；默认关")
     ap.add_argument("--reuse", type=float, default=0.8, help="位置复用强度（0 关闭；真谱桶唯一率约 0.05）")
     ap.add_argument("--repel", type=float, default=1.0, help="组内排斥强度（0 关闭；真谱多押跨度约 5.2 格）")
     ap.add_argument("--pcopy", type=float, default=0.4, help="复制历史位置的概率（真谱 8 条内精确复用 0.63）")
@@ -305,11 +331,14 @@ def main():
 
     df = parse_rhythm(a.rhythm)
     if a.bpm <= 0 and "bpm" in df.columns and df["bpm"].notna().any(): a.bpm = float(df["bpm"].dropna().iloc[0])
-    if (a.min_gap_ms > 0 or a.min_repeat_ms > 0) and a.bpm <= 0:
-        raise SystemExit("--min-gap-ms / --min-repeat-ms 需要 BPM：加 --bpm，或在节奏 csv 里放一列 bpm")
+    if (a.min_gap_ms > 0 or a.min_repeat_ms > 0 or a.min_tapgap_ms > 0 or a.min_tapgap_samecol_ms > 0) and a.bpm <= 0:
+        raise SystemExit("时间类约束 (--min-gap-ms / --min-repeat-ms / --min-tapgap-ms / --min-tapgap-samecol-ms) 需要 BPM：加 --bpm，或在节奏 csv 里放一列 bpm")
     if a.min_gap_ms > 0:
         df, dropped = rhythm_gap_filter(df, a.min_gap_ms, a.bpm)
         print(f"节奏过滤（相邻拍 >= {a.min_gap_ms:.0f} ms，BPM {a.bpm:.0f}）: 去掉 {dropped} 条 note，剩 {len(df)} 条", flush=True)
+    if a.min_tapgap_ms > 0:
+        df, dropped = tapgap_filter(df, a.min_tapgap_ms, a.bpm)
+        print(f"节奏过滤（Tap→Tap/Hold >= {a.min_tapgap_ms:.0f} ms，BPM {a.bpm:.0f}；多押拍整组保留，只丢单 note 拍上离前一条 Tap 太近的 Tap/Hold）: 去掉 {dropped} 条 note，剩 {len(df)} 条", flush=True)
     if a.engine == "token":
         run_token(a, df); return
     rows = df.to_dict("records")

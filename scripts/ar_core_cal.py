@@ -141,7 +141,8 @@ def token_positions(i, xs, ctx_x, ref_x):
         [xs[i - 1] + ac.rel_decode(kk) * ac.NEW_W for kk in range(ac.N_REL)], CELL])
 
 
-def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=None, return_fam=False, min_repeat_ms=0.0, ms_per_beat=None):
+def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=None, return_fam=False, min_repeat_ms=0.0, ms_per_beat=None,
+                     min_tapgap_ms=0.0):
     """b: beats, t: 类型码 (Tap0/Drag1/Hold2/Flick3)。style: 原始 6 维曲风; z_seq: 可选的逐 note 标准化曲风 (覆盖 style)。
     返回位置 x (格); return_fam=True 时再返回逐 note 的 token 家族。calib=None 时退化为未校准的 v3。"""
     z_song = standardize(style, ck); b = np.asarray(b, float); t = np.asarray(t, int)
@@ -185,6 +186,11 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                         while q >= 0 and Tms - b[q] * ms_per_beat < min_repeat_ms:
                             recent.append(xs[q - s] if q >= s else out[q]); q -= 1
                         if recent: p[np.abs(xt[None, :] - np.asarray(recent)[:, None]).min(0) < 0.75] = 0.0
+                    # 可选 (min_tapgap_ms > 0): 「同列的 Tap→Tap/Hold 至少隔 G ms」—— 本条是 Tap/Hold, 上一条 (不同拍) 是 Tap 且不足 G ms,
+                    # 就不许落在上一条那一列 (±0.75 格)。不丢 note, 只挪位置。同拍多押不受影响。
+                    if min_tapgap_ms > 0 and ms_per_beat is not None and g >= 1 and t[g] in (0, 2) and t[g - 1] == 0 \
+                            and 1e-6 < (b[g] - b[g - 1]) * ms_per_beat < min_tapgap_ms:
+                        p[np.abs(xt - prev) < 0.75] = 0.0
                 p /= p.sum(); tok = int(rng.choice(ac.V, p=p))
                 toks[i] = tok; xs[i] = ac.resolve(i, tok, xs, ctx_x, ref_x); fam[g] = ac.token_family(tok)
                 if ls is not None and g >= 1: ls.push(out[g - 1], xs[i], bool(abs(b[g] - b[g - 1]) <= 1e-9))
