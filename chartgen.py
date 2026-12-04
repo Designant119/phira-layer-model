@@ -232,6 +232,16 @@ def draw_preview(out, path):
     print(f"预览图已写出 {path}")
 
 
+def rhythm_gap_filter(df, gap_ms, bpm):
+    """节奏过滤: 与上一个保留拍相隔 >= gap_ms 的拍才保留; 同一拍的 note (多押) 整组保留或整组去掉。
+    真谱本身大量违反这类间隔 (相邻 note 时刻差中位 121ms, 82% 不足 230ms), 所以只作为可选项。"""
+    msb = 60000.0 / bpm; beats = df["beat"].values; keep = []; last = None
+    for v in np.unique(beats):
+        if last is None or (v - last) * msb >= gap_ms - 1e-9: keep.append(v); last = v
+    kp = np.isin(beats, keep)
+    return df[kp].reset_index(drop=True), int((~kp).sum())
+
+
 def run_token(a, df):
     """token 自回归引擎 (默认 v5b, 见 ar_core_cal.CKPT_PATH) + 分表校准, 按新门选候选。"""
     import importlib
@@ -240,17 +250,25 @@ def run_token(a, df):
     m, ck = acc.load(); calib = acc.load_calib(); styles = ck["style_table"]
     R, bands, charts = E.real_ref(); pooled = E.pooled_train(charts)
     b = df["beat"].values.astype(float); t = df["t"].values.astype(int)
+    msb = (60000.0 / a.bpm) if a.bpm > 0 else None            # 每拍毫秒数, 只有开了时间类约束才需要
+    kw = dict(min_repeat_ms=a.min_repeat_ms, ms_per_beat=msb)
     rng = np.random.RandomState(a.seed); cands = []
-    print(f"节奏: {len(df)} note, 共 {df['beat'].nunique()} 个时刻（引擎 token: {os.path.basename(acc.CKPT_PATH)} + {os.path.basename(acc.RATIO_PATH) if calib is not None else '无校准'}）", flush=True)
+    print(f"节奏: {len(df)} note, 共 {df['beat'].nunique()} 个时刻（引擎 token: {os.path.basename(acc.CKPT_PATH)} + {os.path.basename(acc.RATIO_PATH) if calib is not None else '无校准'}）"
+          + (f"；相邻拍 >= {a.min_gap_ms:.0f} ms" if a.min_gap_ms > 0 else "") + (f"；同位置重复 >= {a.min_repeat_ms:.0f} ms" if a.min_repeat_ms > 0 else ""), flush=True)
     for s in range(a.tries):
         st = styles[rng.randint(len(styles))][2]
-        x = acc.sample_chart_cal(m, ck, b, t, st, a.seed * 100 + s, calib)
+        x = acc.sample_chart_cal(m, ck, b, t, st, a.seed * 100 + s, calib, **kw)
         mm = E.metrics_of(x, b, t, pooled); j = E.judge(mm, bands)
         ok = bool(j["gates"].get("new_pass", False))
         cands.append((ok, x, mm))
         print(f"  候选 {s}: 新门 {'过' if ok else '没过'} | |dx| {mm['dxmed']:.2f} 同列率 {mm['dsame']:.2f} 近列率 {mm['dtight']:.2f}", flush=True)
     oks = [c for c in cands if c[0]]
-    pick = oks[0] if oks else max(cands, key=lambda c: c[2]["dxmed"])
+    if a.min_repeat_ms > 0:
+        # 同位置重复约束是用户取向, 与真谱统计相悖 (真谱 22% 的同位置重复不足 230ms): 新门不适用, 直接取第一个候选
+        pick = cands[0]
+        print("注意: --min-repeat-ms 已开, 新门按真谱统计设定、在此不适用, 取第一个候选")
+    else:
+        pick = oks[0] if oks else max(cands, key=lambda c: c[2]["dxmed"])
     x, mm = pick[1], pick[2]
     out = pd.DataFrame(dict(beat=df["beat"].values, type=df["type"].values, match_x=x))
     out.to_csv(a.out, index=False)
@@ -262,10 +280,16 @@ def run_token(a, df):
 
 def main():
     ap = argparse.ArgumentParser(description="Phi 谱面草稿生成器")
-    ap.add_argument("--rhythm", required=True, help="节奏 csv（beat,type[,multi]）")
+    ap.add_argument("--rhythm", required=True, help="节奏 csv（beat,type[,multi][,bpm]）")
     ap.add_argument("--out", default="chart_out.csv", help="输出谱面 csv")
     ap.add_argument("--preview", default=None, help="可选：输出预览图 png")
-    ap.add_argument("--tries", type=int, default=4, help="采样次数，取分布最接近先验的一版")
+    ap.add_argument("--tries", type=int, default=4, help="采样次数，取过新门的第一版")
+    ap.add_argument("--min-gap-ms", type=float, default=0.0,
+                    help="可选：相邻两拍的击打时刻至少隔这么多毫秒（不足的拍整组去掉，同拍多押保留）。需要 --bpm 或节奏 csv 的 bpm 列。"
+                         "注意真谱 82%% 的相邻转移不足 230ms，开了会少一半 note；默认关")
+    ap.add_argument("--min-repeat-ms", type=float, default=0.0,
+                    help="可选：同一位置（±0.75 格）上两条 note 的击打时刻至少隔这么多毫秒（解码时屏蔽落进这个范围的 token）。需要 BPM；默认关")
+    ap.add_argument("--bpm", type=float, default=0.0, help="曲子 BPM（上面两个时间约束要用；不填则读节奏 csv 的 bpm 列）")
     ap.add_argument("--reuse", type=float, default=0.8, help="位置复用强度（0 关闭；真谱桶唯一率约 0.05）")
     ap.add_argument("--repel", type=float, default=1.0, help="组内排斥强度（0 关闭；真谱多押跨度约 5.2 格）")
     ap.add_argument("--pcopy", type=float, default=0.4, help="复制历史位置的概率（真谱 8 条内精确复用 0.63）")
@@ -280,6 +304,12 @@ def main():
     a = ap.parse_args()
 
     df = parse_rhythm(a.rhythm)
+    if a.bpm <= 0 and "bpm" in df.columns and df["bpm"].notna().any(): a.bpm = float(df["bpm"].dropna().iloc[0])
+    if (a.min_gap_ms > 0 or a.min_repeat_ms > 0) and a.bpm <= 0:
+        raise SystemExit("--min-gap-ms / --min-repeat-ms 需要 BPM：加 --bpm，或在节奏 csv 里放一列 bpm")
+    if a.min_gap_ms > 0:
+        df, dropped = rhythm_gap_filter(df, a.min_gap_ms, a.bpm)
+        print(f"节奏过滤（相邻拍 >= {a.min_gap_ms:.0f} ms，BPM {a.bpm:.0f}）: 去掉 {dropped} 条 note，剩 {len(df)} 条", flush=True)
     if a.engine == "token":
         run_token(a, df); return
     rows = df.to_dict("records")
