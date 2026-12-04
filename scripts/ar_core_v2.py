@@ -1,0 +1,180 @@
+"""ar_core (v2): 整块自回归离散 token 生成器 + 节奏自指通道。
+
+每条 note 的输出是一个 token:
+  照抄上文第 j 条 (j=0..C-1, 12 个) | 照抄本块内第 k 条之前 (k=1..8) | 照抄「同节奏先例」第 j 个 (j=1..N_REF) | 新位置: 0.25 格, 64 格
+「同节奏先例」= 本曲已生成的部分里, 局部节奏上下文 (前/本/后类型, 前/后拍距) 相同的最近 N_REF 条 note; 生成时取它们当时的位置作为输入。
+照抄 = 精确复用; 新位置量化到 0.25 格。条件: 节奏 16 条 + 上文 12 条 + 前 64 条直方图 + 曲风 6 维。
+训练: teacher forcing, 16 步并行; 生成: 块内逐条采样。曲级划分 seed42 (同 diff_core.build_dataset)。
+"""
+import os, sys, time, numpy as np, torch, torch.nn as nn
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import diff_core as dc
+from diff_core import L, C, NB, SB, COND_DIM, chunk_cond, rhythm_feats, ctx_feats
+from feel_metrics import song_traits
+
+N_LAG, N_REF, N_NEW, NEW_W, EMB, STEP_EMB = 8, 4, 64, 0.25, 16, 16
+CTX0, LAG0, REF0, NEW0 = 0, C, C + N_LAG, C + N_LAG + N_REF
+V = C + N_LAG + N_REF + N_NEW
+DIN = COND_DIM + L * (EMB + 2) + STEP_EMB + 2 * N_REF
+
+
+def new_cell(x): return int(np.clip(np.round((x + 8.0) / NEW_W), 0, N_NEW - 1))
+def new_x(c): return -8.0 + NEW_W * c
+
+
+def rhythm_refs(b, t, n_ref=N_REF):
+    """每条 note 的同节奏先例索引 [n, n_ref] (最近的在前, 无则 -1)。只用节奏, 不用位置。"""
+    n = len(b); dt = np.clip(np.diff(b), 0, 4)
+    dtp = np.r_[4.0, dt]; dtn = np.r_[dt, 4.0]; tp = np.r_[t[0], t[:-1]]; tn = np.r_[t[1:], t[-1]]
+    occ = {}; refs = np.full((n, n_ref), -1, int)
+    for i in range(n):
+        k = (int(tp[i]), int(t[i]), int(tn[i]), round(float(dtp[i]), 3), round(float(dtn[i]), 3))
+        lst = occ.get(k, []); prev = lst[-n_ref:][::-1]
+        if len(prev): refs[i, :len(prev)] = prev
+        lst.append(i); occ[k] = lst
+    return refs
+
+
+def encode_chunk(xs, ctx_x, ctx_ok, ref_x, ref_ok):
+    """真实位置 → token。优先级: 本块内最近的一致位置 > 上文最近的一致位置 > 同节奏先例 > 新格子。无效位 = -1"""
+    m = len(xs); y = np.full(L, -1, int)
+    for i in range(m):
+        xi = xs[i]; tok = -1
+        for k in range(1, min(N_LAG, i) + 1):
+            if abs(xi - xs[i - k]) < 0.15: tok = LAG0 + k - 1; break
+        if tok < 0:
+            for j in range(C - 1, -1, -1):
+                if ctx_ok[j] and abs(xi - ctx_x[j]) < 0.15: tok = CTX0 + j; break
+        if tok < 0:
+            for j in range(N_REF):
+                if ref_ok[i, j] and abs(xi - ref_x[i, j]) < 0.15: tok = REF0 + j; break
+        if tok < 0: tok = NEW0 + new_cell(xi)
+        y[i] = tok
+    return y
+
+
+def ctx_from_cond(cond):
+    ctx = cond[L * 8: L * 8 + C * 8].reshape(C, 8); return ctx[:, 0] * 8.0, ctx[:, 7] > 0.5
+
+
+class ARModel(nn.Module):
+    def __init__(self, hidden=512, n_ref=N_REF):
+        super().__init__(); self.n_ref = n_ref; self.V = C + N_LAG + n_ref + N_NEW
+        self.emb = nn.Embedding(self.V, EMB)
+        self.mlp = nn.Sequential(nn.Linear(COND_DIM + L * (EMB + 2) + STEP_EMB + 2 * n_ref, hidden), nn.SiLU(),
+                                 nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, self.V))
+        i = np.arange(L); half = STEP_EMB // 2; fr = np.exp(np.arange(half) * (-np.log(100.0) / half))
+        self.register_buffer('step_emb', torch.tensor(np.concatenate([np.sin(i[:, None] * fr[None]), np.cos(i[:, None] * fr[None])], 1), dtype=torch.float32))
+        self.register_buffer('mask', torch.tensor(np.tril(np.ones((L, L)), -1).astype(np.float32)))   # [i,j]=1 当 j<i
+
+    def forward(self, cond, y, xr, valid, refx, refok):
+        """cond [B,COND_DIM]; y/xr/valid [B,L]; refx/refok [B,L,n_ref]。第 i 步只看 j<i 的 token。"""
+        B = cond.shape[0]
+        e = self.emb(y.clamp(min=0)) * valid[..., None]
+        feat = torch.cat([e, xr[..., None], valid[..., None]], -1)
+        pref = (self.mask[None, :, :, None] * feat[:, None, :, :]).reshape(B, L, L * (EMB + 2))
+        parts = [cond[:, None, :].expand(B, L, COND_DIM), pref, self.step_emb[None].expand(B, L, STEP_EMB)]
+        if self.n_ref: parts += [refx, refok]
+        return self.mlp(torch.cat(parts, -1).reshape(B * L, -1)).reshape(B, L, self.V)
+
+
+def build_ar_data(n_ref=N_REF):
+    """训练块 + token 标签 + 同节奏先例位置。曲风归一化沿用 diff_chunks.npz。"""
+    W = dc.W
+    z = np.load(os.path.join(W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd, style_table = z['mu'], z['sd'], z['style_table']
+    charts = dc.load_charts(os.path.join(W, 'step3_notes_dedup.csv'))
+    for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
+    tr, te = dc.split_songs([c['file'] for c in charts])
+    X, Cd, Vd, Y, RX, RK = [], [], [], [], [], []
+    for c in charts:
+        if c['file'] not in tr: continue
+        RF = rhythm_feats(c['b'], c['t']); CF = ctx_feats(c['x'], c['b'], c['t']); st = (song_traits(c['x'], c['b'], c['t']) - mu) / sd
+        refs = rhythm_refs(c['b'], c['t'], n_ref); n = len(c['x'])
+        for s in range(0, n, L // 2):
+            m = min(L, n - s); xx = np.zeros(L, np.float32); vv = np.zeros(L, np.float32); xx[:m] = c['x'][s:s + m] / 8.0; vv[:m] = 1.0
+            cond = chunk_cond(c['x'], c['b'], c['t'], RF, CF, s, st); ctx_x, ctx_ok = ctx_from_cond(cond)
+            rx = np.zeros((L, n_ref), np.float32); rk = np.zeros((L, n_ref), np.float32)
+            for i in range(m):
+                for j in range(n_ref):
+                    k = refs[s + i, j]
+                    if k >= 0: rx[i, j] = c['x'][k] / 8.0; rk[i, j] = 1.0
+            X.append(xx); Vd.append(vv); Cd.append(cond); RX.append(rx); RK.append(rk)
+            Y.append(encode_chunk(c['x'][s:s + m], ctx_x, ctx_ok, rx * 8.0, rk > 0.5))
+    return (np.array(X), np.array(Cd), np.array(Vd), np.array(Y), np.array(RX), np.array(RK), mu, sd, style_table)
+
+
+def train_ar(steps=30000, B=48, lr=1e-3, hidden=512, seed=0, out=None, log_every=250, save_every=2000, lr_min=0.0):
+    torch.set_num_threads(2); torch.manual_seed(seed); np.random.seed(seed)
+    out = out or os.path.join(dc.W, 'tmp', 'ar_model.pt')
+    cache = os.path.join(dc.W, 'tmp', 'ar_chunks_v2.npz')
+    if os.path.exists(cache):
+        z = np.load(cache, allow_pickle=True); X, Cd, Vd, Y, RX, RK, mu, sd, style_table = (z[k] for k in ['X', 'Cd', 'Vd', 'Y', 'RX', 'RK', 'mu', 'sd', 'style_table'])
+    else:
+        t0 = time.time(); X, Cd, Vd, Y, RX, RK, mu, sd, style_table = build_ar_data()
+        np.savez(cache, X=X, Cd=Cd, Vd=Vd, Y=Y, RX=RX, RK=RK, mu=mu, sd=sd, style_table=np.array(style_table, dtype=object))
+        print(f"数据块 {X.shape} 用时 {time.time()-t0:.0f}s", flush=True)
+    N = len(X); vc = np.bincount(Y[Y >= 0], minlength=V).astype(float) / (Y >= 0).sum()
+    print(f"训练块 {N}; token 占比 照抄上文 {vc[:CTX0+C].sum():.3f} 本块内 {vc[LAG0:LAG0+N_LAG].sum():.3f} 同节奏先例 {vc[REF0:REF0+N_REF].sum():.3f} 新格子 {vc[NEW0:].sum():.3f}", flush=True)
+    T = (torch.from_numpy(a) for a in (X, Cd, Vd, Y, RX, RK)); Xt, Ct, Vt, Yt, RXt, RKt = T
+    model = ARModel(hidden); ema = ARModel(hidden); ema.load_state_dict(model.state_dict())
+    for p in ema.parameters(): p.requires_grad_(False)
+    opt = torch.optim.Adam(model.parameters(), lr=lr); lossf = nn.CrossEntropyLoss()
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min) if lr_min > 0 else None
+    t0 = time.time(); run = acc = 0.0
+    for step in range(1, steps + 1):
+        idx = torch.from_numpy(np.random.randint(0, N, B)); y = Yt[idx]; valid = (y >= 0).float(); xr = Xt[idx] * valid
+        logits = model(Ct[idx], y, xr, valid, RXt[idx], RKt[idx])
+        loss = lossf(logits.reshape(-1, V), y.clamp(min=0).reshape(-1))
+        opt.zero_grad(); loss.backward(); opt.step()
+        if sched is not None: sched.step()
+        with torch.no_grad():
+            for pe, pm in zip(ema.parameters(), model.parameters()): pe.mul_(0.999).add_(pm, alpha=0.001)
+        run += loss.item(); acc += (logits.argmax(-1) == y)[y >= 0].float().mean().item()
+        if step % log_every == 0:
+            print(f"step {step} CE {run/log_every:.4f} top1 {acc/log_every:.4f} {(time.time()-t0)/step*1000:.0f} ms/step", flush=True); run = acc = 0.0
+        if step % save_every == 0 or step == steps:
+            torch.save(dict(state=model.state_dict(), ema=ema.state_dict(), hidden=hidden, n_ref=N_REF, step=step, mu=mu, sd=sd,
+                            style_table=style_table), out)
+    return out
+
+
+def load_ar(path=None, use_ema=True):
+    path = path or os.path.join(dc.W, 'tmp', 'ar_model.pt')
+    ck = torch.load(path, map_location='cpu', weights_only=False)
+    m = ARModel(ck['hidden'], ck.get('n_ref', N_REF)); m.load_state_dict(ck['ema'] if use_ema else ck['state']); m.eval(); return m, ck
+
+
+def sample_chunk_ar(model, cond, ctx_x, ctx_ok, ref_x, ref_ok, m, rng, temp=1.0):
+    """块内逐条采样。ref_x/ref_ok [L,n_ref]: 同节奏先例的位置 (格) 与有效位。返回位置 (格) 与 token"""
+    cond_t = torch.from_numpy(cond)[None]; toks = np.full(L, -1, int); xs = np.zeros(L); n_ref = model.n_ref
+    with torch.no_grad():
+        for i in range(m):
+            y = torch.from_numpy(toks)[None]; valid = torch.from_numpy((toks >= 0).astype(np.float32))[None]
+            rx = torch.from_numpy(ref_x[:, :n_ref] / 8.0)[None].float() if n_ref else torch.zeros(1, L, 0)
+            rk = torch.from_numpy(ref_ok[:, :n_ref].astype(np.float32))[None] if n_ref else torch.zeros(1, L, 0)
+            logits = model(cond_t, y, torch.from_numpy(xs / 8.0)[None].float(), valid, rx, rk)[0, i].numpy() / temp
+            logits[CTX0: CTX0 + C][~ctx_ok] = -1e9
+            if i < N_LAG: logits[LAG0 + i: LAG0 + N_LAG] = -1e9
+            logits[REF0: REF0 + n_ref][~ref_ok[i, :n_ref]] = -1e9
+            p = np.exp(logits - logits.max()); p /= p.sum(); tok = int(rng.choice(V, p=p))
+            toks[i] = tok
+            if tok < CTX0 + C: xs[i] = ctx_x[tok]
+            elif tok < REF0: xs[i] = xs[i - (tok - LAG0) - 1]
+            elif tok < NEW0: xs[i] = ref_x[i, tok - REF0]
+            else: xs[i] = new_x(tok - NEW0)
+    return xs[:m], toks[:m]
+
+
+def sample_chart_ar(model, b, t, style, rng, temp=1.0):
+    """按真实节奏骨架逐块生成。style = 已归一化 6 维曲风。返回位置 (格) 与 token 统计"""
+    n = len(b); RF = rhythm_feats(b, t); refs = rhythm_refs(b, t, model.n_ref); out = np.zeros(n); cnt = np.zeros(4)
+    for s in range(0, n, L):
+        m = min(L, n - s); CF = ctx_feats(out, b, t); cond = chunk_cond(out, b, t, RF, CF, s, style)
+        ctx_x, ctx_ok = ctx_from_cond(cond); ref_x = np.zeros((L, model.n_ref)); ref_ok = np.zeros((L, model.n_ref), bool)
+        for i in range(m):
+            for j in range(model.n_ref):
+                k = refs[s + i, j]
+                if k >= 0: ref_x[i, j] = out[k]; ref_ok[i, j] = True
+        xs, toks = sample_chunk_ar(model, cond, ctx_x, ctx_ok, ref_x, ref_ok, m, rng, temp); out[s:s + m] = xs
+        cnt[0] += (toks < CTX0 + C).sum(); cnt[1] += ((toks >= LAG0) & (toks < REF0)).sum(); cnt[2] += ((toks >= REF0) & (toks < NEW0)).sum(); cnt[3] += (toks >= NEW0).sum()
+    return out, dict(ctx=cnt[0] / n, lag=cnt[1] / n, ref=cnt[2] / n, new=cnt[3] / n)
