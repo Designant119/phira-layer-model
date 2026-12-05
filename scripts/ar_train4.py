@@ -18,21 +18,31 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ar_core as ac
 
 RECIPE = dict(v5=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, hidden=512, style8=False, out='ar_v5.pt'),
-              v6=dict(steps=50000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, style8=True, out='ar_v6.pt'))
+              v6=dict(steps=50000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, style8=True, out='ar_v6.pt'),
+              # v7 = v5b 配方 + unlikelihood 惩罚 (把两条解码规则训进模型); v7h = 训练时硬屏蔽 (对照臂)
+              v7=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, style8=False, out='ar_v7.pt', pen_mode='unlik'),
+              v7h=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, style8=False, out='ar_v7h.pt', pen_mode='hard'))
 
 if __name__ == '__main__':
-    ap = argparse.ArgumentParser(); ap.add_argument('--recipe', choices=['v5', 'v6'], default='v5')
+    ap = argparse.ArgumentParser(); ap.add_argument('--recipe', choices=['v5', 'v6', 'v7', 'v7h'], default='v5')
     ap.add_argument('--steps', type=int); ap.add_argument('--batch', type=int); ap.add_argument('--lr', type=float)
     ap.add_argument('--lr_min', type=float); ap.add_argument('--wd', type=float); ap.add_argument('--dropout', type=float)
     ap.add_argument('--no-mirror', action='store_true'); ap.add_argument('--hidden', type=int)
     ap.add_argument('--seed', type=int, default=0); ap.add_argument('--eval_every', type=int, default=1000); ap.add_argument('--out')
+    ap.add_argument('--pen_lambda', type=float, default=5.0, help='v7: unlikelihood 惩罚系数')
     a = ap.parse_args(); rc = RECIPE[a.recipe]
     g = lambda k, v: v if v is not None else rc[k]
-    out = os.path.join(ac.dc.W, 'models', g('out', a.out))
+    out = a.out if (a.out and os.path.isabs(a.out)) else os.path.join(ac.dc.W, 'models', g('out', a.out))
     print(f"{a.recipe} 训练 steps={g('steps', a.steps)} batch={g('batch', a.batch)} lr={g('lr', a.lr)}->{g('lr_min', a.lr_min)} "
           f"wd={g('wd', a.wd)} dropout={g('dropout', a.dropout)} hidden={g('hidden', a.hidden)} mirror={not a.no_mirror} "
           f"曲风={'8 维 (含 drag 两维)' if rc['style8'] else '6 维'} → {out}", flush=True)
-    ac.train_ar_v4(steps=g('steps', a.steps), B=g('batch', a.batch), lr=g('lr', a.lr), lr_min=g('lr_min', a.lr_min), wd=g('wd', a.wd),
-                   dropout=g('dropout', a.dropout), mirror=not a.no_mirror, hidden=g('hidden', a.hidden), seed=a.seed,
-                   out=out, eval_every=a.eval_every, style8=rc['style8'])
+    if rc.get('pen_mode'):
+        print(f"[{a.recipe}] 惩罚 {rc['pen_mode']}, λ={a.pen_lambda}", flush=True)
+        ac.train_ar_v5(steps=g('steps', a.steps), B=g('batch', a.batch), lr=g('lr', a.lr), lr_min=g('lr_min', a.lr_min), wd=g('wd', a.wd),
+                       dropout=g('dropout', a.dropout), mirror=not a.no_mirror, hidden=g('hidden', a.hidden), seed=a.seed,
+                       out=out, eval_every=a.eval_every, pen_mode=rc['pen_mode'], pen_lambda=a.pen_lambda)
+    else:
+        ac.train_ar_v4(steps=g('steps', a.steps), B=g('batch', a.batch), lr=g('lr', a.lr), lr_min=g('lr_min', a.lr_min), wd=g('wd', a.wd),
+                       dropout=g('dropout', a.dropout), mirror=not a.no_mirror, hidden=g('hidden', a.hidden), seed=a.seed,
+                       out=out, eval_every=a.eval_every, style8=rc['style8'])
     print("done", flush=True)

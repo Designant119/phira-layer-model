@@ -142,7 +142,7 @@ def token_positions(i, xs, ctx_x, ref_x):
 
 
 def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=None, return_fam=False, min_repeat_ms=0.0, ms_per_beat=None,
-                     min_tapgap_ms=0.0, tap_sep_ms=230.0, tap_sep_grid=1.0):
+                     min_tapgap_ms=0.0, tap_sep_ms=230.0, tap_sep_grid=1.0, same_beat_mask=True):
     """b: beats, t: 类型码 (Tap0/Drag1/Hold2/Flick3)。style: 原始 6 维曲风; z_seq: 可选的逐 note 标准化曲风 (覆盖 style)。
     返回位置 x (格); return_fam=True 时再返回逐 note 的 token 家族。calib=None 时退化为未校准的 v3。"""
     z_song = standardize(style, ck); b = np.asarray(b, float); t = np.asarray(t, int)
@@ -176,7 +176,7 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                         p = p * calib.mult(ls.index(), bk, DRAG1 if (g >= 1 and t[g] == 1 and t[g - 1] == 1) else DRAG0, bin_of(np.abs(xt - prev)))
                     # 同拍不重叠: 真谱 (去重后) 同拍相邻 note 的间距 >= 0.75 格 (全库 70224 对里只有 7 对例外)。模型会以 3–5% 的概率
                     # 把同押照抄到本拍已有的位置上 (两条 note 叠在同一处), 这里屏蔽所有落在本拍已有 note ±0.75 格内的 token。
-                    if g >= 1 and abs(b[g] - b[g - 1]) <= 1e-9:
+                    if same_beat_mask and g >= 1 and abs(b[g] - b[g - 1]) <= 1e-9:      # same_beat_mask=False 用于检验「模型自己学会了没有」
                         same = [xs[q] for q in range(i) if abs(b[s + q] - b[g]) <= 1e-9] + [out[j] for j in range(max(0, s - 4), s) if abs(b[j] - b[g]) <= 1e-9]
                         if same: p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < 0.75] = 0.0
                     # 可选 (min_repeat_ms > 0): 最近 G 毫秒内用过的位置, ±0.75 格内不再落 note —— 「同位置至少隔 G 毫秒」。
