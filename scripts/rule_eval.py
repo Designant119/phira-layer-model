@@ -41,7 +41,8 @@ def main():
         print(f"\n== {os.path.basename(path)} (pen={ck.get('pen_mode', '无')}, step {ck.get('step')})")
         print(f"  (1) 禁带里的概率质量 (TF, 测试块): 同拍重叠 平均 {fm['p1']:.3f} (质量>0.5 的步占 {fm['big1']:.3f}; 有禁带的步占全部 {fm['share1']:.3f})"
               f" | 近距 Tap/Hold 平均 {fm['p2']:.3f} (质量>0.5 的步占 {fm['big2']:.3f}; 有禁带的步占 {fm['share2']:.3f})")
-        for label, kw in (('屏蔽全关', dict(same_beat_mask=False, tap_sep_ms=0.0)), ('屏蔽全开', dict())):
+        print(f"  验证 CE (训练时记录) {ck.get('val', {}).get('ce', float('nan')):.3f} (v5b 3.384) | 惩罚系数 同拍 {ck.get('lambda_sb', ck.get('pen_lambda', '无'))} / 近距 {ck.get('lambda_nt', ck.get('pen_lambda', '无'))}")
+        for label, kw in (('屏蔽全关', dict(same_beat_mask=False, tap_sep_ms=0.0)), ('只关同拍屏蔽', dict(same_beat_mask=False)), ('屏蔽全开', dict())):
             ov = []; nr = []; gates = []; soft = []; dx = []
             for n, c in enumerate(cs):
                 msb = 60000.0 / am['bpm'][c['file']]; o = np.lexsort((c['t'], c['b'])); bt = c['b'][o]; tt = c['t'][o]

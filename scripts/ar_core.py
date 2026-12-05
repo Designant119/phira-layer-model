@@ -414,19 +414,21 @@ def forbidden_mass(model, D, n=2000, seed=0, near_ms=230.0, batch=128):
 
 
 def train_ar_v5(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, mirror=True, seed=0,
-                 out=None, eval_every=1000, log_every=250, pen_mode='unlik', pen_lambda=5.0, near_ms=230.0):
+                 out=None, eval_every=1000, log_every=250, pen_mode='unlik', pen_lambda=5.0, near_ms=230.0, pen_lambda_sb=None, pen_lambda_nt=None):
     """v7: v5b 配方 (镜像增强 + dropout 0.4 + wd 5e-2) + 把两条解码规则训进模型。
-    pen_mode = 'unlik' (默认): 对落在禁带里的概率质量 m 加惩罚 −lam·log(1−m) (只在有禁带、且正确答案不在禁带里的步上);
+    pen_mode = 'unlik' (默认): 对落在禁带里的概率质量 m 加惩罚 −λ·log(1−m) (只在有禁带、且正确答案不在禁带里的步上);
+              λ 可分开给: pen_lambda_sb (同拍不重叠) / pen_lambda_nt (近距 Tap/Hold), 不给则都用 pen_lambda;
               'hard': 训练时直接屏蔽禁带 token (对照臂 —— 预期学不进去: 禁带 token 拿不到梯度);
               'none': 不加 (即 v5b 配方)。
     每 eval_every 步在验证块上看: CE / top1 / 两条禁带里的概率质量 (EMA 权重); 存验证 CE 最低的检查点。"""
     torch.set_num_threads(2); torch.manual_seed(seed); np.random.seed(seed)
+    lsb = pen_lambda if pen_lambda_sb is None else pen_lambda_sb; lnt = pen_lambda if pen_lambda_nt is None else pen_lambda_nt
     tag = 'v7' if pen_mode == 'unlik' else 'v7_' + pen_mode
     out = out or os.path.join(dc.W, 'models', f'ar_{tag}.pt')
     Dtr = build_chunks(('train',), mirror, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_v7_train{int(mirror)}.npz'))
     Dva = build_chunks(('val',), False, cache=os.path.join(dc.W, 'tmp', 'ar_chunks_v7_val.npz'))
     table = style_table_full(False)
-    print(f"[{tag}] 训练块 {len(Dtr[0])} (镜像={mirror}), 验证块 {len(Dva[0])}; 惩罚 {pen_mode}, λ={pen_lambda}, 禁带时间窗 {near_ms:.0f}ms; dropout {dropout}, wd {wd}", flush=True)
+    print(f"[{tag}] 训练块 {len(Dtr[0])} (镜像={mirror}), 验证块 {len(Dva[0])}; 惩罚 {pen_mode}, λ 同拍 {lsb} / 近距 {lnt}, 禁带时间窗 {near_ms:.0f}ms; dropout {dropout}, wd {wd}", flush=True)
     Xn, Cn, RXn, Mn = Dtr[0], Dtr[1], Dtr[4], Dtr[10]
     Xt, Ct, Vt, Yt, RXt, RKt = (torch.from_numpy(np.asarray(a)) for a in Dtr[:6])
     N = len(Xt); model = ARModel(hidden, N_REF, dropout); ema = ARModel(hidden, N_REF, dropout); ema.load_state_dict(model.state_dict())
@@ -444,9 +446,9 @@ def train_ar_v5(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, h
         has1 = (F1.max(-1).values > 0) & (valid > 0.5) & ~gold_in; has2 = (F2.max(-1).values > 0) & (valid > 0.5) & ~gold_in
         pen = torch.zeros(())
         if pen_mode == 'unlik':
-            if has1.any(): pen = pen - torch.log1p(-m1[has1].clamp(max=1 - 1e-6)).mean()
-            if has2.any(): pen = pen - torch.log1p(-m2[has2].clamp(max=1 - 1e-6)).mean()
-        loss = ce + pen_lambda * pen
+            if has1.any() and lsb > 0: pen = pen - lsb * torch.log1p(-m1[has1].clamp(max=1 - 1e-6)).mean()
+            if has2.any() and lnt > 0: pen = pen - lnt * torch.log1p(-m2[has2].clamp(max=1 - 1e-6)).mean()
+        loss = ce + pen
         opt.zero_grad(); loss.backward(); opt.step(); sched.step()
         with torch.no_grad():
             for pe, pm in zip(ema.parameters(), model.parameters()): pe.mul_(0.999).add_(pm, alpha=0.001)
@@ -461,7 +463,8 @@ def train_ar_v5(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, h
             print(f"  >> step {step} 验证 (EMA): CE {ev['ce']:.3f} top1 {ev['top1']:.3f} | 禁带质量 (TF) 同拍 {fm['p1']:.3f} 近距tap {fm['p2']:.3f}"
                   f" | 训练 CE {last[0]:.3f}", flush=True)
             ck = dict(state=model.state_dict(), ema=ema.state_dict(), hidden=hidden, n_ref=N_REF, dropout=dropout, n_style=SB, step=step, val=ev, fmass=fm,
-                      mu=Dtr[6], sd=Dtr[7], fill=Dtr[9], style_table=table, mirror=mirror, pen_mode=pen_mode, pen_lambda=pen_lambda, near_ms=near_ms)
+                      mu=Dtr[6], sd=Dtr[7], fill=Dtr[9], style_table=table, mirror=mirror, pen_mode=pen_mode, pen_lambda=pen_lambda,
+                      lambda_sb=lsb, lambda_nt=lnt, near_ms=near_ms)
             if ev['ce'] < best[0]: best = (ev['ce'], step); torch.save(ck, out)
     torch.save(ck, out + '.last.pt')
     print(f"最佳验证 CE {best[0]:.3f} @ step {best[1]} → {out}; 末步另存 {out}.last.pt; 用时 {time.time()-t0:.0f}s", flush=True)
