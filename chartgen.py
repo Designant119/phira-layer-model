@@ -270,11 +270,13 @@ def run_token(a, df):
     R, bands, charts = E.real_ref(); pooled = E.pooled_train(charts)
     b = df["beat"].values.astype(float); t = df["t"].values.astype(int)
     msb = (60000.0 / a.bpm) if a.bpm > 0 else None            # 每拍毫秒数, 只有开了时间类约束才需要
-    kw = dict(min_repeat_ms=a.min_repeat_ms, min_tapgap_ms=a.min_tapgap_samecol_ms, ms_per_beat=msb)
+    tap_sep = 0.0 if a.no_tap_separation else 230.0     # 近距 Tap/Hold 要么对齐要么隔开 (默认开, 需要 BPM)
+    kw = dict(min_repeat_ms=a.min_repeat_ms, min_tapgap_ms=a.min_tapgap_samecol_ms, ms_per_beat=msb, tap_sep_ms=tap_sep)
     rng = np.random.RandomState(a.seed); cands = []
     print(f"节奏: {len(df)} note, 共 {df['beat'].nunique()} 个时刻（引擎 token: {os.path.basename(acc.CKPT_PATH)} + {os.path.basename(acc.RATIO_PATH) if calib is not None else '无校准'}）"
           + (f"；相邻拍 >= {a.min_gap_ms:.0f} ms" if a.min_gap_ms > 0 else "") + (f"；同位置重复 >= {a.min_repeat_ms:.0f} ms" if a.min_repeat_ms > 0 else "")
-          + (f"；同列 Tap→Tap/Hold >= {a.min_tapgap_samecol_ms:.0f} ms" if a.min_tapgap_samecol_ms > 0 else ""), flush=True)
+          + (f"；同列 Tap→Tap/Hold >= {a.min_tapgap_samecol_ms:.0f} ms" if a.min_tapgap_samecol_ms > 0 else "")
+          + ("" if (tap_sep > 0 and msb) else "；未提供 BPM, 「近距 Tap 要么对齐要么隔开」不生效" if tap_sep > 0 else ""), flush=True)
     for s in range(a.tries):
         st = styles[rng.randint(len(styles))][2]
         x = acc.sample_chart_cal(m, ck, b, t, st, a.seed * 100 + s, calib, **kw)
@@ -309,7 +311,9 @@ def main():
                          "注意真谱 82%% 的相邻转移不足 230ms，开了会少一半 note；默认关")
     ap.add_argument("--min-repeat-ms", type=float, default=0.0,
                     help="可选：同一位置（±0.75 格）上两条 note 的击打时刻至少隔这么多毫秒（解码时屏蔽落进这个范围的 token）。需要 BPM；默认关")
-    ap.add_argument("--bpm", type=float, default=0.0, help="曲子 BPM（上面两个时间约束要用；不填则读节奏 csv 的 bpm 列）")
+    ap.add_argument("--bpm", type=float, default=0.0, help="曲子 BPM（时间类规则要用；不填则读节奏 csv 的 bpm 列）")
+    ap.add_argument("--no-tap-separation", action="store_true",
+                    help="关闭默认规则「230ms 内的 Tap/Hold 要么对齐、要么隔开至少 1 格」")
     ap.add_argument("--min-tapgap-ms", type=float, default=0.0,
                     help="可选：Tap 后面紧跟的 Tap / Hold 至少隔这么多毫秒（只管 Tap→Tap、Tap→Hold，不管 drag / flick）。"
                          "节奏过滤: 单 note 拍上太近的那条 Tap/Hold 丢掉，多押拍整组保留。真谱 85%% 的这类对不足 230ms，开了会丢很多 tap；默认关")

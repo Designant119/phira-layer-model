@@ -142,7 +142,7 @@ def token_positions(i, xs, ctx_x, ref_x):
 
 
 def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=None, return_fam=False, min_repeat_ms=0.0, ms_per_beat=None,
-                     min_tapgap_ms=0.0):
+                     min_tapgap_ms=0.0, tap_sep_ms=230.0, tap_sep_grid=1.0):
     """b: beats, t: 类型码 (Tap0/Drag1/Hold2/Flick3)。style: 原始 6 维曲风; z_seq: 可选的逐 note 标准化曲风 (覆盖 style)。
     返回位置 x (格); return_fam=True 时再返回逐 note 的 token 家族。calib=None 时退化为未校准的 v3。"""
     z_song = standardize(style, ck); b = np.asarray(b, float); t = np.asarray(t, int)
@@ -191,6 +191,18 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                     if min_tapgap_ms > 0 and ms_per_beat is not None and g >= 1 and t[g] in (0, 2) and t[g - 1] == 0 \
                             and 1e-6 < (b[g] - b[g - 1]) * ms_per_beat < min_tapgap_ms:
                         p[np.abs(xt - prev) < 0.75] = 0.0
+                    # 默认开 (tap_sep_ms > 0, 需要 BPM): 时间上贴得很近的 Tap/Hold, 要么完全对齐 (成柱), 要么隔开 >= tap_sep_grid 格 ——
+                    # 「错开 0.15–1 格」这一带不落 note。依据 (20 首同节奏): 相邻 Tap/Hold 不足 0.15s 时落在这一带的真谱 1%, 生成谱 7%;
+                    # 两条 note 差半格又只差零点几秒, 落下来就像粘在一起又没对齐。只管 Tap/Hold (drag/flick 小步连续移动是正常的),
+                    # 同拍多押不算 (真谱紧双押常为 0.889 格)。
+                    if tap_sep_ms > 0 and ms_per_beat is not None and g >= 1 and t[g] in (0, 2):
+                        Tms = b[g] * ms_per_beat; q = g - 1; near = []
+                        while q >= 0 and Tms - b[q] * ms_per_beat < tap_sep_ms:
+                            if t[q] in (0, 2) and Tms - b[q] * ms_per_beat > 1e-6: near.append(xs[q - s] if q >= s else out[q])
+                            q -= 1
+                        if near:
+                            dmin = np.abs(xt[None, :] - np.asarray(near)[:, None]).min(0)
+                            p[(dmin >= 0.15) & (dmin < tap_sep_grid)] = 0.0
                 p /= p.sum(); tok = int(rng.choice(ac.V, p=p))
                 toks[i] = tok; xs[i] = ac.resolve(i, tok, xs, ctx_x, ref_x); fam[g] = ac.token_family(tok)
                 if ls is not None and g >= 1: ls.push(out[g - 1], xs[i], bool(abs(b[g] - b[g - 1]) <= 1e-9))
