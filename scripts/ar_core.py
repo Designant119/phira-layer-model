@@ -80,13 +80,18 @@ def ctx_from_cond(cond):
 
 
 class ARModel(nn.Module):
-    def __init__(self, hidden=512, n_ref=N_REF, dropout=0.0, n_style=SB):
+    def __init__(self, hidden=512, n_ref=N_REF, dropout=0.0, n_style=SB, n_layers=2):
         """dropout: 隐层 dropout 比例 (函数式实现, 不改变权重文件的结构, 旧检查点照常加载)。
-        n_style: 曲风向量维数 (旧模型 6, v6 起 8: 多出 drag 步长中位 + drag 同列率), 决定输入宽度"""
-        super().__init__(); self.n_ref = n_ref; self.V = V; self.p = float(dropout); self.n_style = n_style
+        n_style: 曲风向量维数 (旧模型 6, v6 起 8: 多出 drag 步长中位 + drag 同列率), 决定输入宽度。
+        n_layers: 隐层数 (一层 = Linear+SiLU)。2 = 旧结构 in→h→h→V, 键仍是 mlp.0 / mlp.2 / mlp.4; 更深时输出层下标 = 2·n_layers,
+                  键随层数变, 由检查点的 n_layers 决定"""
+        super().__init__(); self.n_ref = n_ref; self.V = V; self.p = float(dropout); self.n_style = n_style; n_layers = int(n_layers)
+        if n_layers < 1: raise ValueError(f'n_layers 须 ≥ 1, 收到 {n_layers}')
+        self.n_layers = n_layers
         self.emb = nn.Embedding(V, EMB)
-        self.mlp = nn.Sequential(nn.Linear(COND_DIM + (n_style - SB) + L * (EMB + 2) + STEP_EMB + 2 * n_ref, hidden), nn.SiLU(),
-                                 nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, V))
+        mlp = [nn.Linear(COND_DIM + (n_style - SB) + L * (EMB + 2) + STEP_EMB + 2 * n_ref, hidden), nn.SiLU()]
+        mlp += [m for _ in range(n_layers - 1) for m in (nn.Linear(hidden, hidden), nn.SiLU())] + [nn.Linear(hidden, V)]
+        self.mlp = nn.Sequential(*mlp)
         i = np.arange(L); half = STEP_EMB // 2; fr = np.exp(np.arange(half) * (-np.log(10000.0) / half))
         self.register_buffer('step_emb', torch.tensor(np.concatenate([np.sin(i[:, None] * fr[None]), np.cos(i[:, None] * fr[None])], 1), dtype=torch.float32))
         self.register_buffer('mask', torch.tensor(np.tril(np.ones((L, L)), -1).astype(np.float32)))   # [i,j]=1 当 j<i
@@ -99,9 +104,9 @@ class ARModel(nn.Module):
         pref = (self.mask[None, :, :, None] * feat[:, None, :, :]).reshape(B, L, L * (EMB + 2))
         parts = [cond[:, None, :].expand(-1, L, -1), pref, self.step_emb[None].expand(B, L, STEP_EMB), refx, refok]   # cond 宽度随曲风维数变
         h = torch.cat(parts, -1).reshape(B * L, -1)
-        h = nn.functional.dropout(nn.functional.silu(self.mlp[0](h)), self.p, self.training)
-        h = nn.functional.dropout(nn.functional.silu(self.mlp[2](h)), self.p, self.training)
-        return self.mlp[4](h).reshape(B, L, V)
+        for k in range(self.n_layers):   # 每个隐层: silu(Linear) → dropout; 2 层时即 mlp[0] / mlp[2] → mlp[4], 与旧写法逐位相同
+            h = nn.functional.dropout(nn.functional.silu(self.mlp[2 * k](h)), self.p, self.training)
+        return self.mlp[2 * self.n_layers](h).reshape(B, L, V)
 
 
 def build_ar_data(n_ref=N_REF):
@@ -168,7 +173,7 @@ def train_ar(steps=30000, B=48, lr=1e-3, hidden=512, seed=0, out=None, log_every
 def load_ar(path=None, use_ema=True):
     path = path or os.path.join(dc.W, 'tmp', 'ar_model.pt')
     ck = torch.load(path, map_location='cpu', weights_only=False)
-    m = ARModel(ck['hidden'], ck.get('n_ref', N_REF), ck.get('dropout', 0.0), ck.get('n_style', SB)); m.load_state_dict(ck['ema'] if use_ema else ck['state']); m.eval(); return m, ck
+    m = ARModel(ck['hidden'], ck.get('n_ref', N_REF), ck.get('dropout', 0.0), ck.get('n_style', SB), ck.get('n_layers', 2)); m.load_state_dict(ck['ema'] if use_ema else ck['state']); m.eval(); return m, ck
 
 
 def sample_chunk_ar(model, cond, ctx_x, ctx_ok, ref_x, ref_ok, m, rng, temp=1.0):
@@ -292,10 +297,11 @@ def eval_chunks(model, D, batch=256):
 
 
 def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, mirror=True, hidden=512, seed=0,
-                 out=None, eval_every=1000, log_every=250, style8=False):
+                 out=None, eval_every=1000, log_every=250, style8=False, n_layers=2, threads=2):
     """v5/v6 训练: 镜像增强 + dropout + AdamW 权重衰减; 每 eval_every 步在验证曲的块上评估 EMA 权重, 只存验证 CE 最低的检查点。
-    style8=True (v6): 曲风 8 维 (6 维 + drag 步长中位 + drag 同列率); 检查点记 n_style / fill, 采样曲风表 = 训练曲 + 验证曲。"""
-    torch.set_num_threads(2); torch.manual_seed(seed); np.random.seed(seed)
+    style8=True (v6): 曲风 8 维 (6 维 + drag 步长中位 + drag 同列率); 检查点记 n_style / fill, 采样曲风表 = 训练曲 + 验证曲。
+    n_layers: ARModel 隐层数 (2 = 旧结构, 记入检查点); threads: torch 线程数。"""
+    torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
     tag = 'v6' if style8 else 'v5'; n_style = 8 if style8 else SB
     out = out or os.path.join(dc.W, 'models', f'ar_{tag}.pt')
     Dtr = build_chunks(('train',), mirror, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}_train{int(mirror)}.npz'), style8=style8)
@@ -304,7 +310,7 @@ def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, 
     print(f"训练块 {len(Dtr[0])} (镜像={mirror}), 验证块 {len(Dva[0])}, 曲风 {n_style} 维, 采样曲风表 {len(table)} 条; dropout {dropout}, wd {wd}"
           + (f"; drag 缺失填充值 {np.round(Dtr[9], 3).tolist()}" if style8 else ''), flush=True)
     Xt, Ct, Vt, Yt, RXt, RKt = (torch.from_numpy(a) for a in Dtr[:6]); N = len(Xt)
-    model = ARModel(hidden, N_REF, dropout, n_style); ema = ARModel(hidden, N_REF, dropout, n_style); ema.load_state_dict(model.state_dict())
+    model = ARModel(hidden, N_REF, dropout, n_style, n_layers); ema = ARModel(hidden, N_REF, dropout, n_style, n_layers); ema.load_state_dict(model.state_dict())
     for p in ema.parameters(): p.requires_grad_(False)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd); lossf = nn.CrossEntropyLoss()
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min)
@@ -322,7 +328,7 @@ def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, 
         if step % eval_every == 0 or step == steps:
             ev = eval_chunks(ema, Dva)
             print(f"  >> step {step} 验证 (EMA): CE {ev['ce']:.3f}  top1 {ev['top1']:.3f}  同押位置±1 {ev['mate']:.3f}   | 训练 CE {last[0]:.3f} top1 {last[1]:.3f}", flush=True)
-            ck = dict(state=model.state_dict(), ema=ema.state_dict(), hidden=hidden, n_ref=N_REF, dropout=dropout, n_style=n_style, step=step, val=ev,
+            ck = dict(state=model.state_dict(), ema=ema.state_dict(), hidden=hidden, n_ref=N_REF, dropout=dropout, n_style=n_style, n_layers=n_layers, step=step, val=ev,
                       mu=Dtr[6], sd=Dtr[7], fill=Dtr[9], style_table=table, mirror=mirror)
             if ev['ce'] < best[0]: best = (ev['ce'], step); torch.save(ck, out)
     torch.save(ck, out + '.last.pt')
@@ -414,14 +420,16 @@ def forbidden_mass(model, D, n=2000, seed=0, near_ms=230.0, batch=128):
 
 
 def train_ar_v5(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, mirror=True, seed=0,
-                 out=None, eval_every=1000, log_every=250, pen_mode='unlik', pen_lambda=5.0, near_ms=230.0, pen_lambda_sb=None, pen_lambda_nt=None):
+                 out=None, eval_every=1000, log_every=250, pen_mode='unlik', pen_lambda=5.0, near_ms=230.0, pen_lambda_sb=None, pen_lambda_nt=None,
+                 n_layers=2, threads=2):
     """v7: v5b 配方 (镜像增强 + dropout 0.4 + wd 5e-2) + 把两条解码规则训进模型。
     pen_mode = 'unlik' (默认): 对落在禁带里的概率质量 m 加惩罚 −λ·log(1−m) (只在有禁带、且正确答案不在禁带里的步上);
               λ 可分开给: pen_lambda_sb (同拍不重叠) / pen_lambda_nt (近距 Tap/Hold), 不给则都用 pen_lambda;
               'hard': 训练时直接屏蔽禁带 token (对照臂 —— 预期学不进去: 禁带 token 拿不到梯度);
               'none': 不加 (即 v5b 配方)。
-    每 eval_every 步在验证块上看: CE / top1 / 两条禁带里的概率质量 (EMA 权重); 存验证 CE 最低的检查点。"""
-    torch.set_num_threads(2); torch.manual_seed(seed); np.random.seed(seed)
+    每 eval_every 步在验证块上看: CE / top1 / 两条禁带里的概率质量 (EMA 权重); 存验证 CE 最低的检查点。
+    n_layers: ARModel 隐层数 (2 = 旧结构, 记入检查点); threads: torch 线程数。"""
+    torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
     lsb = pen_lambda if pen_lambda_sb is None else pen_lambda_sb; lnt = pen_lambda if pen_lambda_nt is None else pen_lambda_nt
     tag = 'v7' if pen_mode == 'unlik' else 'v7_' + pen_mode
     out = out or os.path.join(dc.W, 'models', f'ar_{tag}.pt')
@@ -431,7 +439,7 @@ def train_ar_v5(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, h
     print(f"[{tag}] 训练块 {len(Dtr[0])} (镜像={mirror}), 验证块 {len(Dva[0])}; 惩罚 {pen_mode}, λ 同拍 {lsb} / 近距 {lnt}, 禁带时间窗 {near_ms:.0f}ms; dropout {dropout}, wd {wd}", flush=True)
     Xn, Cn, RXn, Mn = Dtr[0], Dtr[1], Dtr[4], Dtr[10]
     Xt, Ct, Vt, Yt, RXt, RKt = (torch.from_numpy(np.asarray(a)) for a in Dtr[:6])
-    N = len(Xt); model = ARModel(hidden, N_REF, dropout); ema = ARModel(hidden, N_REF, dropout); ema.load_state_dict(model.state_dict())
+    N = len(Xt); model = ARModel(hidden, N_REF, dropout, n_layers=n_layers); ema = ARModel(hidden, N_REF, dropout, n_layers=n_layers); ema.load_state_dict(model.state_dict())
     for p in ema.parameters(): p.requires_grad_(False)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd); sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min)
     best = (float('inf'), 0); t0 = time.time(); run = dict(ce=0.0, acc=0.0, m1=0.0, m2=0.0, k=0); last = (float('nan'), float('nan'))
@@ -462,7 +470,7 @@ def train_ar_v5(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, h
             ev = eval_chunks(ema, Dva); fm = forbidden_mass(ema, Dva, n=2000, near_ms=near_ms)
             print(f"  >> step {step} 验证 (EMA): CE {ev['ce']:.3f} top1 {ev['top1']:.3f} | 禁带质量 (TF) 同拍 {fm['p1']:.3f} 近距tap {fm['p2']:.3f}"
                   f" | 训练 CE {last[0]:.3f}", flush=True)
-            ck = dict(state=model.state_dict(), ema=ema.state_dict(), hidden=hidden, n_ref=N_REF, dropout=dropout, n_style=SB, step=step, val=ev, fmass=fm,
+            ck = dict(state=model.state_dict(), ema=ema.state_dict(), hidden=hidden, n_ref=N_REF, dropout=dropout, n_style=SB, n_layers=n_layers, step=step, val=ev, fmass=fm,
                       mu=Dtr[6], sd=Dtr[7], fill=Dtr[9], style_table=table, mirror=mirror, pen_mode=pen_mode, pen_lambda=pen_lambda,
                       lambda_sb=lsb, lambda_nt=lnt, near_ms=near_ms)
             if ev['ce'] < best[0]: best = (ev['ce'], step); torch.save(ck, out)

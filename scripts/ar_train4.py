@@ -11,19 +11,22 @@ v6 (--recipe v6): v5b 的配方 (hidden 384, dropout 0.4, wd 5e-2) + 曲风 8 �
     nohup python3 scripts/ar_train4.py --recipe v6 > tmp/ar_train_v6.log 2>&1 &        # 约 35 分钟 (5 万步, 2 核)
     python3 scripts/ar_eval_ckpt.py models/ar_v5b.pt models/ar_v6.pt                   # 同一把尺子对比
     python3 scripts/drag_style_eval.py models/ar_v5b.pt models/ar_v6.pt                 # drag 黏度能不能跟着歌走
-可选: --steps --batch --lr --lr_min --wd --dropout --no-mirror --hidden --seed --eval_every --out (覆盖配方默认值)
+容量扩容 (--hidden / --layers 覆盖配方; 一定带 --out, 否则写回配方的默认文件):
+    nohup python3 scripts/ar_train4.py --recipe v5 --hidden 768 --layers 3 --dropout 0.4 --wd 5e-2 --out ar_v5b_768x3.pt > tmp/ar_train_768x3.log 2>&1 &
+    python3 scripts/check_capacity.py                                                  # 各档参数量 / 前向耗时 / 内存粗估, 不训练
+可选: --steps --batch --lr --lr_min --wd --dropout --no-mirror --hidden --layers --threads --seed --eval_every --out (覆盖配方默认值)
 """
 import argparse, sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ar_core as ac
 
-RECIPE = dict(v5=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, hidden=512, style8=False, out='ar_v5.pt'),
-              v6=dict(steps=50000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, style8=True, out='ar_v6.pt'),
+RECIPE = dict(v5=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, hidden=512, layers=2, style8=False, out='ar_v5.pt'),
+              v6=dict(steps=50000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, layers=2, style8=True, out='ar_v6.pt'),
               # v7 = v5b 配方 + unlikelihood 惩罚 (把两条解码规则训进模型); v7h = 训练时硬屏蔽 (对照臂)
-              v7=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, style8=False, out='ar_v7.pt', pen_mode='unlik'),
-              v7h=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, style8=False, out='ar_v7h.pt', pen_mode='hard'),
+              v7=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, layers=2, style8=False, out='ar_v7.pt', pen_mode='unlik'),
+              v7h=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, layers=2, style8=False, out='ar_v7h.pt', pen_mode='hard'),
               # v7b = 只重罚同拍不重叠 (λ 20), 近距 Tap 轻罚 (λ 1): 看同拍这条能不能在不伤主目标的前提下训进去
-              v7b=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, style8=False, out='ar_v7b.pt', pen_mode='unlik',
+              v7b=dict(steps=30000, batch=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, layers=2, style8=False, out='ar_v7b.pt', pen_mode='unlik',
                        lambda_sb=20.0, lambda_nt=1.0))
 
 if __name__ == '__main__':
@@ -31,6 +34,7 @@ if __name__ == '__main__':
     ap.add_argument('--steps', type=int); ap.add_argument('--batch', type=int); ap.add_argument('--lr', type=float)
     ap.add_argument('--lr_min', type=float); ap.add_argument('--wd', type=float); ap.add_argument('--dropout', type=float)
     ap.add_argument('--no-mirror', action='store_true'); ap.add_argument('--hidden', type=int)
+    ap.add_argument('--layers', type=int, help='隐层数 (不给则用配方的 layers; 2 = 旧结构)'); ap.add_argument('--threads', type=int, default=2, help='torch 线程数')
     ap.add_argument('--seed', type=int, default=0); ap.add_argument('--eval_every', type=int, default=1000); ap.add_argument('--out')
     ap.add_argument('--pen_lambda', type=float, default=5.0, help='v7: unlikelihood 惩罚系数 (两条禁带共用)')
     ap.add_argument('--pen_lambda_sb', type=float, default=None, help='只给同拍不重叠禁带的系数 (不给则用配方的)'); ap.add_argument('--pen_lambda_nt', type=float, default=None, help='只给近距 Tap/Hold 禁带的系数')
@@ -38,16 +42,18 @@ if __name__ == '__main__':
     g = lambda k, v: v if v is not None else rc[k]
     out = a.out if (a.out and os.path.isabs(a.out)) else os.path.join(ac.dc.W, 'models', g('out', a.out))
     print(f"{a.recipe} 训练 steps={g('steps', a.steps)} batch={g('batch', a.batch)} lr={g('lr', a.lr)}->{g('lr_min', a.lr_min)} "
-          f"wd={g('wd', a.wd)} dropout={g('dropout', a.dropout)} hidden={g('hidden', a.hidden)} mirror={not a.no_mirror} "
+          f"wd={g('wd', a.wd)} dropout={g('dropout', a.dropout)} hidden={g('hidden', a.hidden)} layers={g('layers', a.layers)} threads={a.threads} "
+          f"mirror={not a.no_mirror} "
           f"曲风={'8 维 (含 drag 两维)' if rc['style8'] else '6 维'} → {out}", flush=True)
     if rc.get('pen_mode'):
         lsb = a.pen_lambda_sb if a.pen_lambda_sb is not None else rc.get('lambda_sb', a.pen_lambda); lnt = a.pen_lambda_nt if a.pen_lambda_nt is not None else rc.get('lambda_nt', a.pen_lambda)
         print(f"[{a.recipe}] 惩罚 {rc['pen_mode']}, λ 同拍 {lsb} / 近距 {lnt}", flush=True)
         ac.train_ar_v5(steps=g('steps', a.steps), B=g('batch', a.batch), lr=g('lr', a.lr), lr_min=g('lr_min', a.lr_min), wd=g('wd', a.wd),
                        dropout=g('dropout', a.dropout), mirror=not a.no_mirror, hidden=g('hidden', a.hidden), seed=a.seed,
-                       out=out, eval_every=a.eval_every, pen_mode=rc['pen_mode'], pen_lambda=a.pen_lambda, pen_lambda_sb=lsb, pen_lambda_nt=lnt)
+                       out=out, eval_every=a.eval_every, pen_mode=rc['pen_mode'], pen_lambda=a.pen_lambda, pen_lambda_sb=lsb, pen_lambda_nt=lnt,
+                       n_layers=g('layers', a.layers), threads=a.threads)
     else:
         ac.train_ar_v4(steps=g('steps', a.steps), B=g('batch', a.batch), lr=g('lr', a.lr), lr_min=g('lr_min', a.lr_min), wd=g('wd', a.wd),
                        dropout=g('dropout', a.dropout), mirror=not a.no_mirror, hidden=g('hidden', a.hidden), seed=a.seed,
-                       out=out, eval_every=a.eval_every, style8=rc['style8'])
+                       out=out, eval_every=a.eval_every, style8=rc['style8'], n_layers=g('layers', a.layers), threads=a.threads)
     print("done", flush=True)
