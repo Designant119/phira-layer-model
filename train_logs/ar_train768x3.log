@@ -1,0 +1,154 @@
+v5 训练 steps=30000 batch=96 lr=0.001->0.0001 wd=0.05 dropout=0.4 hidden=768 layers=3 threads=8 mirror=True 曲风=6 维 → D:\谱面排键模型\robot_chartimg_work\models\ar_v5b_768x3.pt
+训练块 62428 (镜像=True), 验证块 5988, 曲风 6 维, 采样曲风表 311 条; dropout 0.4, wd 0.05
+step 250 训练 CE 3.866 top1 0.150  499 ms/step
+step 500 训练 CE 3.657 top1 0.171  495 ms/step
+step 750 训练 CE 3.620 top1 0.177  501 ms/step
+step 1000 训练 CE 3.586 top1 0.182  510 ms/step
+  >> step 1000 验证 (EMA): CE 4.144  top1 0.160  同押位置±1 0.268   | 训练 CE 3.586 top1 0.182
+step 1250 训练 CE 3.558 top1 0.188  558 ms/step
+step 1500 训练 CE 3.522 top1 0.193  589 ms/step
+step 1750 训练 CE 3.511 top1 0.195  578 ms/step
+step 2000 训练 CE 3.483 top1 0.199  570 ms/step
+  >> step 2000 验证 (EMA): CE 3.696  top1 0.176  同押位置±1 0.333   | 训练 CE 3.483 top1 0.199
+step 2250 训练 CE 3.464 top1 0.203  581 ms/step
+step 2500 训练 CE 3.441 top1 0.207  587 ms/step
+step 2750 训练 CE 3.444 top1 0.206  587 ms/step
+step 3000 训练 CE 3.415 top1 0.210  582 ms/step
+  >> step 3000 验证 (EMA): CE 3.583  top1 0.189  同押位置±1 0.386   | 训练 CE 3.415 top1 0.210
+step 3250 训练 CE 3.406 top1 0.214  581 ms/step
+step 3500 训练 CE 3.405 top1 0.214  583 ms/step
+step 3750 训练 CE 3.384 top1 0.217  584 ms/step
+step 4000 训练 CE 3.374 top1 0.219  582 ms/step
+  >> step 4000 验证 (EMA): CE 3.521  top1 0.198  同押位置±1 0.419   | 训练 CE 3.374 top1 0.219
+step 4250 训练 CE 3.361 top1 0.221  583 ms/step
+step 4500 训练 CE 3.342 top1 0.224  588 ms/step
+step 4750 训练 CE 3.335 top1 0.225  591 ms/step
+step 5000 训练 CE 3.325 top1 0.226  591 ms/step
+  >> step 5000 验证 (EMA): CE 3.479  top1 0.204  同押位置±1 0.436   | 训练 CE 3.325 top1 0.226
+step 5250 训练 CE 3.325 top1 0.226  598 ms/step
+step 5500 训练 CE 3.318 top1 0.228  604 ms/step
+step 5750 训练 CE 3.305 top1 0.231  612 ms/step
+step 6000 训练 CE 3.294 top1 0.234  611 ms/step
+  >> step 6000 验证 (EMA): CE 3.446  top1 0.209  同押位置±1 0.446   | 训练 CE 3.294 top1 0.234
+step 6250 训练 CE 3.290 top1 0.233  622 ms/step
+step 6500 训练 CE 3.285 top1 0.234  629 ms/step
+step 6750 训练 CE 3.279 top1 0.235  636 ms/step
+step 7000 训练 CE 3.264 top1 0.238  644 ms/step
+  >> step 7000 验证 (EMA): CE 3.420  top1 0.213  同押位置±1 0.458   | 训练 CE 3.264 top1 0.238
+step 7250 训练 CE 3.277 top1 0.235  642 ms/step
+step 7500 训练 CE 3.262 top1 0.238  638 ms/step
+step 7750 训练 CE 3.254 top1 0.240  633 ms/step
+step 8000 训练 CE 3.243 top1 0.241  628 ms/step
+  >> step 8000 验证 (EMA): CE 3.401  top1 0.217  同押位置±1 0.463   | 训练 CE 3.243 top1 0.241
+step 8250 训练 CE 3.247 top1 0.240  627 ms/step
+step 8500 训练 CE 3.227 top1 0.243  631 ms/step
+step 8750 训练 CE 3.228 top1 0.244  631 ms/step
+step 9000 训练 CE 3.223 top1 0.245  631 ms/step
+  >> step 9000 验证 (EMA): CE 3.385  top1 0.219  同押位置±1 0.468   | 训练 CE 3.223 top1 0.245
+step 9250 训练 CE 3.232 top1 0.242  630 ms/step
+step 9500 训练 CE 3.229 top1 0.243  629 ms/step
+step 9750 训练 CE 3.199 top1 0.248  628 ms/step
+step 10000 训练 CE 3.214 top1 0.245  626 ms/step
+  >> step 10000 验证 (EMA): CE 3.372  top1 0.221  同押位置±1 0.472   | 训练 CE 3.214 top1 0.245
+step 10250 训练 CE 3.212 top1 0.246  626 ms/step
+step 10500 训练 CE 3.191 top1 0.250  624 ms/step
+step 10750 训练 CE 3.199 top1 0.247  624 ms/step
+step 11000 训练 CE 3.182 top1 0.251  623 ms/step
+  >> step 11000 验证 (EMA): CE 3.361  top1 0.222  同押位置±1 0.477   | 训练 CE 3.182 top1 0.251
+step 11250 训练 CE 3.189 top1 0.249  624 ms/step
+step 11500 训练 CE 3.180 top1 0.253  623 ms/step
+step 11750 训练 CE 3.178 top1 0.252  623 ms/step
+step 12000 训练 CE 3.183 top1 0.250  621 ms/step
+  >> step 12000 验证 (EMA): CE 3.351  top1 0.223  同押位置±1 0.480   | 训练 CE 3.183 top1 0.250
+step 12250 训练 CE 3.183 top1 0.251  620 ms/step
+step 12500 训练 CE 3.170 top1 0.253  618 ms/step
+step 12750 训练 CE 3.164 top1 0.254  619 ms/step
+step 13000 训练 CE 3.157 top1 0.255  617 ms/step
+  >> step 13000 验证 (EMA): CE 3.342  top1 0.224  同押位置±1 0.484   | 训练 CE 3.157 top1 0.255
+step 13250 训练 CE 3.159 top1 0.254  615 ms/step
+step 13500 训练 CE 3.160 top1 0.255  614 ms/step
+step 13750 训练 CE 3.158 top1 0.254  612 ms/step
+step 14000 训练 CE 3.152 top1 0.257  609 ms/step
+  >> step 14000 验证 (EMA): CE 3.335  top1 0.225  同押位置±1 0.488   | 训练 CE 3.152 top1 0.257
+step 14250 训练 CE 3.146 top1 0.257  607 ms/step
+step 14500 训练 CE 3.152 top1 0.256  604 ms/step
+step 14750 训练 CE 3.138 top1 0.257  602 ms/step
+step 15000 训练 CE 3.142 top1 0.255  600 ms/step
+  >> step 15000 验证 (EMA): CE 3.328  top1 0.226  同押位置±1 0.491   | 训练 CE 3.142 top1 0.255
+step 15250 训练 CE 3.127 top1 0.259  598 ms/step
+step 15500 训练 CE 3.139 top1 0.258  596 ms/step
+step 15750 训练 CE 3.130 top1 0.259  593 ms/step
+step 16000 训练 CE 3.130 top1 0.259  591 ms/step
+  >> step 16000 验证 (EMA): CE 3.322  top1 0.227  同押位置±1 0.492   | 训练 CE 3.130 top1 0.259
+step 16250 训练 CE 3.125 top1 0.260  589 ms/step
+step 16500 训练 CE 3.118 top1 0.261  587 ms/step
+step 16750 训练 CE 3.115 top1 0.261  585 ms/step
+step 17000 训练 CE 3.107 top1 0.263  584 ms/step
+  >> step 17000 验证 (EMA): CE 3.316  top1 0.228  同押位置±1 0.494   | 训练 CE 3.107 top1 0.263
+step 17250 训练 CE 3.114 top1 0.261  582 ms/step
+step 17500 训练 CE 3.101 top1 0.264  581 ms/step
+step 17750 训练 CE 3.098 top1 0.262  579 ms/step
+step 18000 训练 CE 3.092 top1 0.265  577 ms/step
+  >> step 18000 验证 (EMA): CE 3.310  top1 0.229  同押位置±1 0.495   | 训练 CE 3.092 top1 0.265
+step 18250 训练 CE 3.104 top1 0.262  576 ms/step
+step 18500 训练 CE 3.094 top1 0.264  574 ms/step
+step 18750 训练 CE 3.080 top1 0.266  573 ms/step
+step 19000 训练 CE 3.086 top1 0.266  571 ms/step
+  >> step 19000 验证 (EMA): CE 3.305  top1 0.230  同押位置±1 0.497   | 训练 CE 3.086 top1 0.266
+step 19250 训练 CE 3.104 top1 0.262  570 ms/step
+step 19500 训练 CE 3.082 top1 0.267  569 ms/step
+step 19750 训练 CE 3.080 top1 0.267  567 ms/step
+step 20000 训练 CE 3.079 top1 0.267  566 ms/step
+  >> step 20000 验证 (EMA): CE 3.301  top1 0.230  同押位置±1 0.500   | 训练 CE 3.079 top1 0.267
+step 20250 训练 CE 3.073 top1 0.267  565 ms/step
+step 20500 训练 CE 3.074 top1 0.267  564 ms/step
+step 20750 训练 CE 3.076 top1 0.268  562 ms/step
+step 21000 训练 CE 3.058 top1 0.268  561 ms/step
+  >> step 21000 验证 (EMA): CE 3.296  top1 0.231  同押位置±1 0.501   | 训练 CE 3.058 top1 0.268
+step 21250 训练 CE 3.083 top1 0.264  560 ms/step
+step 21500 训练 CE 3.061 top1 0.268  559 ms/step
+step 21750 训练 CE 3.069 top1 0.267  558 ms/step
+step 22000 训练 CE 3.055 top1 0.269  557 ms/step
+  >> step 22000 验证 (EMA): CE 3.293  top1 0.231  同押位置±1 0.500   | 训练 CE 3.055 top1 0.269
+step 22250 训练 CE 3.069 top1 0.267  556 ms/step
+step 22500 训练 CE 3.063 top1 0.267  555 ms/step
+step 22750 训练 CE 3.058 top1 0.269  554 ms/step
+step 23000 训练 CE 3.057 top1 0.268  553 ms/step
+  >> step 23000 验证 (EMA): CE 3.289  top1 0.232  同押位置±1 0.501   | 训练 CE 3.057 top1 0.268
+step 23250 训练 CE 3.052 top1 0.269  552 ms/step
+step 23500 训练 CE 3.054 top1 0.270  551 ms/step
+step 23750 训练 CE 3.063 top1 0.269  550 ms/step
+step 24000 训练 CE 3.042 top1 0.272  549 ms/step
+  >> step 24000 验证 (EMA): CE 3.287  top1 0.232  同押位置±1 0.501   | 训练 CE 3.042 top1 0.272
+step 24250 训练 CE 3.048 top1 0.269  548 ms/step
+step 24500 训练 CE 3.050 top1 0.271  548 ms/step
+step 24750 训练 CE 3.056 top1 0.269  547 ms/step
+step 25000 训练 CE 3.034 top1 0.273  546 ms/step
+  >> step 25000 验证 (EMA): CE 3.284  top1 0.232  同押位置±1 0.503   | 训练 CE 3.034 top1 0.273
+step 25250 训练 CE 3.033 top1 0.273  545 ms/step
+step 25500 训练 CE 3.040 top1 0.272  544 ms/step
+step 25750 训练 CE 3.044 top1 0.271  543 ms/step
+step 26000 训练 CE 3.034 top1 0.272  542 ms/step
+  >> step 26000 验证 (EMA): CE 3.282  top1 0.232  同押位置±1 0.503   | 训练 CE 3.034 top1 0.272
+step 26250 训练 CE 3.035 top1 0.273  542 ms/step
+step 26500 训练 CE 3.035 top1 0.272  541 ms/step
+step 26750 训练 CE 3.033 top1 0.273  540 ms/step
+step 27000 训练 CE 3.032 top1 0.273  540 ms/step
+  >> step 27000 验证 (EMA): CE 3.280  top1 0.233  同押位置±1 0.504   | 训练 CE 3.032 top1 0.273
+step 27250 训练 CE 3.046 top1 0.270  539 ms/step
+step 27500 训练 CE 3.034 top1 0.272  538 ms/step
+step 27750 训练 CE 3.029 top1 0.274  538 ms/step
+step 28000 训练 CE 3.022 top1 0.275  537 ms/step
+  >> step 28000 验证 (EMA): CE 3.279  top1 0.233  同押位置±1 0.504   | 训练 CE 3.022 top1 0.275
+step 28250 训练 CE 3.032 top1 0.272  537 ms/step
+step 28500 训练 CE 3.035 top1 0.273  536 ms/step
+step 28750 训练 CE 3.032 top1 0.272  536 ms/step
+step 29000 训练 CE 3.031 top1 0.273  535 ms/step
+  >> step 29000 验证 (EMA): CE 3.277  top1 0.233  同押位置±1 0.506   | 训练 CE 3.031 top1 0.273
+step 29250 训练 CE 3.020 top1 0.275  535 ms/step
+step 29500 训练 CE 3.026 top1 0.274  534 ms/step
+step 29750 训练 CE 3.025 top1 0.274  533 ms/step
+step 30000 训练 CE 3.026 top1 0.274  532 ms/step
+  >> step 30000 验证 (EMA): CE 3.276  top1 0.233  同押位置±1 0.506   | 训练 CE 3.026 top1 0.274
+最佳验证 CE 3.276 @ step 30000 → D:\谱面排键模型\robot_chartimg_work\models\ar_v5b_768x3.pt; 末步另存 D:\谱面排键模型\robot_chartimg_work\models\ar_v5b_768x3.pt.last.pt; 用时 15980s
+done
