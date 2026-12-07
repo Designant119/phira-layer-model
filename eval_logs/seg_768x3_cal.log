@@ -1,0 +1,25 @@
+训练曲谱 311; 状态切点: 近期跳变中位 3.02/4.73 格; 用时 10s
+真谱各状态的 note 占比 (%): s0:20.6 s1:25.8 s2:28.3 s3:4.4 s4:4.8 s5:4.0 s6:4.1 s7:2.3 s8:1.4 s9:4.2 s10:0.0 s11:0.0
+真谱各曲风桶的 note 占比 (%): b0:35.3 b1:19.8 b2:23.4 b3:21.5
+/home/user/.local/lib/python3.12/site-packages/numpy/lib/_nanfunctions_impl.py:1998: RuntimeWarning: Degrees of freedom <= 0 for slice.
+  var = nanvar(a, axis=axis, dtype=dtype, out=out, ddof=ddof,
+真谱参照 (20 首, 32-note 窗口): 曲内 std dxmed 1.672 reuse8 0.163 meanabs 0.538 dsame 0.108 | 相邻相关 dxmed 0.191 reuse8 0.355 meanabs 0.312 dsame 0.249
+未校准参照生成完毕 用时 44s
+[state+bucket] 两轮估表 + 终版生成完毕 用时 98s
+/home/user/.local/lib/python3.12/site-packages/numpy/lib/_nanfunctions_impl.py:1998: RuntimeWarning: Degrees of freedom <= 0 for slice.
+  var = nanvar(a, axis=axis, dtype=dtype, out=out, ddof=ddof,
+
+== 消融 (20 首, 窗口 32 note; 比值 = 生成 / 真谱, 验收: std 比值 0.8–1.2, 相邻相关比值 0.5–1.5, 新门 >= 0.95) ==
+配置                        新门 | 曲内std比值 dxmed/reuse8/meanabs/dsame     | 相邻相关比值 dxmed/reuse8/dsame    | 中位 dxmed/reuse8/lag1/dsame/dstep     | KS dx/reuse/lag1
+raw(未校准)                0.80 |  0.73  0.74  1.18  1.53 (dxmed/reuse8/meanabs/dsame) |  0.96  0.36 -0.84 (dxmed/reuse8/dsame) | 2.50 0.54 0.12 0.11 2.00 | 0.76 0.25 0.45
+state+bucket            0.90 |  0.79  0.79  1.10  0.87 (dxmed/reuse8/meanabs/dsame) |  0.80  0.47 -0.96 (dxmed/reuse8/dsame) | 3.25 0.50 0.06 0.11 1.50 | 0.38 0.20 0.18
+跨曲标准差之比 (生成/真谱): raw(未校准) dxmed:0.66 reuse8:0.89 lag1:1.28 dsame:0.89 dstep:1.28 | state+bucket dxmed:0.62 reuse8:0.89 lag1:0.70 dsame:0.65 dstep:0.80
+
+违规清单 (硬: 曲内std / 相邻相关 / drag 两项跨曲离散 / 新门; KS 另列):
+  raw(未校准)               ['dxmedstd', 'reuse8std', 'dsamestd', 'reuse8corr', 'dsamecorr', 'gate']  KS>0.2: ['dxmed', 'reuse8', 'lag1']
+  state+bucket           ['dxmedstd', 'reuse8std', 'reuse8corr', 'dsamecorr', 'dsameSpread', 'gate']  KS>0.2: ['dxmed']
+/home/user/Doubao/chats/38453392661469954/robot_chartimg_work/scripts/seg_style.py:205: RuntimeWarning: invalid value encountered in log
+  d = [min(v, 1.0) if np.isfinite(v) else 1.0 for v in np.abs(np.log(e['sr']))] + [min(v, 1.0) if np.isfinite(v) else 1.0 for v in np.abs(np.log(e['cr'][[0, 1, 3]]))]
+
+选型: state+bucket → 校准表存 models/v5bs_768x3_bundle.npz; 用 AR_CALIB=models/v5bs_768x3_bundle.npz 跑 tmp/eval45.py 在 45 首上复核; 用时 100s
+EXIT=0

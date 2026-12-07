@@ -6,7 +6,8 @@
 做法: 校准比值按 局部状态 (12) × 曲风桶 (4) 分表 (见 ar_core_cal.Calib), 真谱侧与模型侧用同一套因果状态;
       样本少的格子向父表收缩。曲风轨迹保留一个「4 小节抖动」对照臂, 用数据回答有没有用。
 用法:
-  python3 scripts/seg_style.py sweep [--songs 20 --round-seeds 2]
+  python3 scripts/seg_style.py sweep [--songs 20 --round-seeds 2] [--ckpt 权重 --configs state+bucket --out 表.npz]
+      --ckpt: 估表用的检查点 (默认 models/ar_v5b.pt); 表是照该模型自己的生成分布估的, 换权重必须重估
 输出 tmp/eval/seg_sweep.log; 违规最少且不比全局表差的配置存 <out> (默认 models/v3s_bundle.npz),
   最优配置的 20 首输出存 tmp/eval/seg/*.csv (可用 scripts/feel_rejudge.py seg=20 复核)。
 """
@@ -129,9 +130,10 @@ def main():
     ap = argparse.ArgumentParser(); ap.add_argument('cmd', nargs='?', default='sweep', choices=['sweep'])
     ap.add_argument('--songs', type=int, default=20); ap.add_argument('--round-seeds', type=int, default=2)
     ap.add_argument('--out', default=os.path.join(E.W, 'models', 'v3s_bundle.npz')); ap.add_argument('--configs', default=None)
+    ap.add_argument('--ckpt', default=None, help='估表用的检查点, 默认 models/ar_v5b.pt (可用 AR_MODEL 覆盖); 校准表必须跟着权重走')
     a = ap.parse_args(); t0 = time.time()
     R, bands, charts = E.real_ref(); pooled = E.pooled_train(charts); bench = E.bench_set(charts)[:a.songs]
-    m, ck = acc.load(); mu, sd = np.asarray(ck['mu']), np.asarray(ck['sd']); styles = ck['style_table']
+    m, ck = acc.load(a.ckpt); mu, sd = np.asarray(ck['mu']), np.asarray(ck['sd']); styles = ck['style_table']
     DRAG = int(ck.get('n_style', 6)) == 8; B = 8 if DRAG else 4; fill = tuple(ck.get('fill', (np.nan, np.nan)))   # v6 起: 曲风桶多一位 drag 黏度
     rng0 = np.random.RandomState(0); pick = [styles[rng0.randint(len(styles))][2] for _ in bench]
     tr, te = dc.split_songs([c['file'] for c in charts]); charts_tr = [c for c in charts if c['file'] in tr]
