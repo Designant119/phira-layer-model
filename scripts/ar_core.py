@@ -216,7 +216,7 @@ def split3(songs):
     return set(rest[kv:]), set(rest[:kv]), te
 
 
-def build_chunks(parts=('train',), mirror=False, cache=None, style8=False):
+def build_chunks(parts=('train',), mirror=False, cache=None, style8=False, diffs=None):
     """曲级三分后取块。mirror=True 时每张谱加一份左右镜像 (x→-x, 同拍内重新升序, 节奏不变)。
     曲风: style8=False 用 6 维, 归一化沿用 diff_chunks.npz; style8=True 用 8 维 (6 维 + drag 步长中位 + drag 同列率),
     归一化参数与缺失填充值由训练曲估计并随缓存保存。
@@ -228,6 +228,7 @@ def build_chunks(parts=('train',), mirror=False, cache=None, style8=False):
                                                                                        z['msb'] if 'msb' in z.files else np.full(len(z['X']), np.nan))
     z = np.load(os.path.join(W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
     charts = dc.load_charts(os.path.join(W, 'step3_notes_dedup.csv'))
+    if diffs: charts = [c for c in charts if c['diff'] in diffs]      # 只取指定难度 (如只训 IN)
     for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
     trc, va, te = split3([c['file'] for c in charts]); part = dict(train=trc, val=va, test=te)
     fill = np.array([np.nan, np.nan])
@@ -297,15 +298,16 @@ def eval_chunks(model, D, batch=256):
 
 
 def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, mirror=True, hidden=512, seed=0,
-                 out=None, eval_every=1000, log_every=250, style8=False, n_layers=2, threads=2):
+                 out=None, eval_every=1000, log_every=250, style8=False, n_layers=2, threads=2, diffs=None):
     """v5/v6 训练: 镜像增强 + dropout + AdamW 权重衰减; 每 eval_every 步在验证曲的块上评估 EMA 权重, 只存验证 CE 最低的检查点。
     style8=True (v6): 曲风 8 维 (6 维 + drag 步长中位 + drag 同列率); 检查点记 n_style / fill, 采样曲风表 = 训练曲 + 验证曲。
     n_layers: ARModel 隐层数 (2 = 旧结构, 记入检查点); threads: torch 线程数。"""
     torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
     tag = 'v6' if style8 else 'v5'; n_style = 8 if style8 else SB
+    if diffs: tag += '_' + ''.join(sorted(diffs))        # 只训指定难度时用独立缓存, 不覆盖全量缓存
     out = out or os.path.join(dc.W, 'models', f'ar_{tag}.pt')
-    Dtr = build_chunks(('train',), mirror, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}_train{int(mirror)}.npz'), style8=style8)
-    Dva = build_chunks(('val',), False, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}_val.npz'), style8=style8)
+    Dtr = build_chunks(('train',), mirror, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}_train{int(mirror)}.npz'), style8=style8, diffs=diffs)
+    Dva = build_chunks(('val',), False, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}_val.npz'), style8=style8, diffs=diffs)
     table = style_table_full(style8, Dtr[9])     # 采样用曲风表: 训练曲 + 验证曲, 顺序同 v3 的表 (测试曲不进)
     print(f"训练块 {len(Dtr[0])} (镜像={mirror}), 验证块 {len(Dva[0])}, 曲风 {n_style} 维, 采样曲风表 {len(table)} 条; dropout {dropout}, wd {wd}"
           + (f"; drag 缺失填充值 {np.round(Dtr[9], 3).tolist()}" if style8 else ''), flush=True)
@@ -421,7 +423,7 @@ def forbidden_mass(model, D, n=2000, seed=0, near_ms=230.0, batch=128):
 
 def train_ar_v5(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=5e-2, dropout=0.4, hidden=384, mirror=True, seed=0,
                  out=None, eval_every=1000, log_every=250, pen_mode='unlik', pen_lambda=5.0, near_ms=230.0, pen_lambda_sb=None, pen_lambda_nt=None,
-                 n_layers=2, threads=2):
+                 n_layers=2, threads=2, diffs=None):
     """v7: v5b 配方 (镜像增强 + dropout 0.4 + wd 5e-2) + 把两条解码规则训进模型。
     pen_mode = 'unlik' (默认): 对落在禁带里的概率质量 m 加惩罚 −λ·log(1−m) (只在有禁带、且正确答案不在禁带里的步上);
               λ 可分开给: pen_lambda_sb (同拍不重叠) / pen_lambda_nt (近距 Tap/Hold), 不给则都用 pen_lambda;

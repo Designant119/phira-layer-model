@@ -38,12 +38,14 @@ if __name__ == '__main__':
     ap.add_argument('--seed', type=int, default=0); ap.add_argument('--eval_every', type=int, default=1000); ap.add_argument('--out')
     ap.add_argument('--pen_lambda', type=float, default=5.0, help='v7: unlikelihood 惩罚系数 (两条禁带共用)')
     ap.add_argument('--pen_lambda_sb', type=float, default=None, help='只给同拍不重叠禁带的系数 (不给则用配方的)'); ap.add_argument('--pen_lambda_nt', type=float, default=None, help='只给近距 Tap/Hold 禁带的系数')
+    ap.add_argument('--diff', default=None, help='只训指定难度, 逗号分隔 (如 IN 或 IN,AT); 不给 = 全部')
     a = ap.parse_args(); rc = RECIPE[a.recipe]
+    diffs = tuple(x.strip() for x in a.diff.split(',')) if a.diff else None
     g = lambda k, v: v if v is not None else rc[k]
     out = a.out if (a.out and os.path.isabs(a.out)) else os.path.join(ac.dc.W, 'models', g('out', a.out))
     print(f"{a.recipe} 训练 steps={g('steps', a.steps)} batch={g('batch', a.batch)} lr={g('lr', a.lr)}->{g('lr_min', a.lr_min)} "
           f"wd={g('wd', a.wd)} dropout={g('dropout', a.dropout)} hidden={g('hidden', a.hidden)} layers={g('layers', a.layers)} threads={a.threads} "
-          f"mirror={not a.no_mirror} "
+          f"mirror={not a.no_mirror} diff={diffs or '全部'} "
           f"曲风={'8 维 (含 drag 两维)' if rc['style8'] else '6 维'} → {out}", flush=True)
     if rc.get('pen_mode'):
         lsb = a.pen_lambda_sb if a.pen_lambda_sb is not None else rc.get('lambda_sb', a.pen_lambda); lnt = a.pen_lambda_nt if a.pen_lambda_nt is not None else rc.get('lambda_nt', a.pen_lambda)
@@ -51,9 +53,9 @@ if __name__ == '__main__':
         ac.train_ar_v5(steps=g('steps', a.steps), B=g('batch', a.batch), lr=g('lr', a.lr), lr_min=g('lr_min', a.lr_min), wd=g('wd', a.wd),
                        dropout=g('dropout', a.dropout), mirror=not a.no_mirror, hidden=g('hidden', a.hidden), seed=a.seed,
                        out=out, eval_every=a.eval_every, pen_mode=rc['pen_mode'], pen_lambda=a.pen_lambda, pen_lambda_sb=lsb, pen_lambda_nt=lnt,
-                       n_layers=g('layers', a.layers), threads=a.threads)
+                       n_layers=g('layers', a.layers), threads=a.threads, diffs=diffs)
     else:
         ac.train_ar_v4(steps=g('steps', a.steps), B=g('batch', a.batch), lr=g('lr', a.lr), lr_min=g('lr_min', a.lr_min), wd=g('wd', a.wd),
                        dropout=g('dropout', a.dropout), mirror=not a.no_mirror, hidden=g('hidden', a.hidden), seed=a.seed,
-                       out=out, eval_every=a.eval_every, style8=rc['style8'], n_layers=g('layers', a.layers), threads=a.threads)
+                       out=out, eval_every=a.eval_every, style8=rc['style8'], n_layers=g('layers', a.layers), threads=a.threads, diffs=diffs)
     print("done", flush=True)
