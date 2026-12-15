@@ -142,7 +142,7 @@ def token_positions(i, xs, ctx_x, ref_x):
 
 
 def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=None, return_fam=False, min_repeat_ms=0.0, ms_per_beat=None,
-                     min_tapgap_ms=0.0, tap_sep_ms=230.0, tap_sep_grid=1.0, same_beat_mask=True):
+                     min_tapgap_ms=0.0, tap_sep_ms=230.0, tap_sep_grid=1.0, same_beat_mask=True, sb_min=0.75):
     """b: beats, t: 类型码 (Tap0/Drag1/Hold2/Flick3)。style: 原始 6 维曲风; z_seq: 可选的逐 note 标准化曲风 (覆盖 style)。
     返回位置 x (格); return_fam=True 时再返回逐 note 的 token 家族。calib=None 时退化为未校准的 v3。"""
     z_song = standardize(style, ck); b = np.asarray(b, float); t = np.asarray(t, int)
@@ -178,7 +178,7 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                     # 把同押照抄到本拍已有的位置上 (两条 note 叠在同一处), 这里屏蔽所有落在本拍已有 note ±0.75 格内的 token。
                     if same_beat_mask and g >= 1 and abs(b[g] - b[g - 1]) <= 1e-9:      # same_beat_mask=False 用于检验「模型自己学会了没有」
                         same = [xs[q] for q in range(i) if abs(b[s + q] - b[g]) <= 1e-9] + [out[j] for j in range(max(0, s - 4), s) if abs(b[j] - b[g]) <= 1e-9]
-                        if same: p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < 0.75] = 0.0
+                        if same: p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < sb_min] = 0.0
                     # 可选 (min_repeat_ms > 0): 最近 G 毫秒内用过的位置, ±0.75 格内不再落 note —— 「同位置至少隔 G 毫秒」。
                     # 真谱自己有 22% 的同位置重复不足 230ms, 所以只作可选项。时间单调, 往回扫到超出 G 为止。
                     if min_repeat_ms > 0 and ms_per_beat is not None and g >= 1:
