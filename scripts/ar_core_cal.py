@@ -20,10 +20,10 @@ EDGES = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 16.001])
 NB = len(EDGES) - 1
 CELL = ac.new_x(np.arange(ac.N_NEW))
 N_BUCKET, N_STATE = 4, 12
-# 生产默认 (2026-12-04): v5b (镜像增强 + dropout 0.4, 验证集选型) + 按状态×曲风桶分表的校准表; 45 首新门 0.978。
-# 旧版: models/ar_v3.pt + models/v3s_bundle.npz (v3 过拟合, 测试块 CE 4.85); 首版: v3 + models/v3c_ratio.npy (全局表)
-RATIO_PATH = os.path.join(dc.W, 'models', 'v5bs_bundle.npz')
-CKPT_PATH = os.path.join(dc.W, 'models', 'ar_v5b.pt')
+# 生产默认 (2026-12-19): v5c —— 修完 Flick 双瓣 (全库 368153→348128 音) 后按 v5b 配方重训 + state 校准表 v5cs_bundle.npz; 45 首新门 1.000。
+# 旧版: v5b + v5bs_bundle.npz (数据带 Flick 假音); 更旧: ar_v3.pt + v3s_bundle.npz (v3 过拟合, 测试块 CE 4.85)
+RATIO_PATH = os.path.join(dc.W, 'models', 'v5cs_bundle.npz')
+CKPT_PATH = os.path.join(dc.W, 'models', 'ar_v5c.pt')
 
 
 def fam_of_tokens():
@@ -142,7 +142,7 @@ def token_positions(i, xs, ctx_x, ref_x):
 
 
 def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=None, return_fam=False, min_repeat_ms=0.0, ms_per_beat=None,
-                     min_tapgap_ms=0.0, tap_sep_ms=230.0, tap_sep_grid=1.0, same_beat_mask=True, sb_min=0.75):
+                     min_tapgap_ms=0.0, tap_sep_ms=230.0, tap_sep_grid=1.0, same_beat_mask=True, sb_min=2.0):
     """b: beats, t: 类型码 (Tap0/Drag1/Hold2/Flick3)。style: 原始 6 维曲风; z_seq: 可选的逐 note 标准化曲风 (覆盖 style)。
     返回位置 x (格); return_fam=True 时再返回逐 note 的 token 家族。calib=None 时退化为未校准的 v3。"""
     z_song = standardize(style, ck); b = np.asarray(b, float); t = np.asarray(t, int)
@@ -174,8 +174,8 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                     p[np.abs(xt) > 7.9] = 0.0      # 场地边界: 真谱 |x| <= 7.79; 「先例+偏移」「相对移动」会把位置推出 ±8, 这里屏蔽
                     if calib is not None:
                         p = p * calib.mult(ls.index(), bk, DRAG1 if (g >= 1 and t[g] == 1 and t[g - 1] == 1) else DRAG0, bin_of(np.abs(xt - prev)))
-                    # 同拍不重叠: 真谱 (去重后) 同拍相邻 note 的间距 >= 0.75 格 (全库 70224 对里只有 7 对例外)。模型会以 3–5% 的概率
-                    # 把同押照抄到本拍已有的位置上 (两条 note 叠在同一处), 这里屏蔽所有落在本拍已有 note ±0.75 格内的 token。
+                    # 同拍最小间距 (2026-12-19 修完 Flick 双瓣后重算): 全库 50199 对同拍相邻里 <1.5 格只有 57 对 (0.11%), <2 格 351 对 (0.7%),
+                    # 最近 1.74 格; 原 sb_min=0.75 是照污染数据 (把 Flick 一分为二) 定的。模型仍偏挤, 按 2 格屏蔽落在本拍已有 note ±2 格内的 token。
                     if same_beat_mask and g >= 1 and abs(b[g] - b[g - 1]) <= 1e-9:      # same_beat_mask=False 用于检验「模型自己学会了没有」
                         same = [xs[q] for q in range(i) if abs(b[s + q] - b[g]) <= 1e-9] + [out[j] for j in range(max(0, s - 4), s) if abs(b[j] - b[g]) <= 1e-9]
                         if same: p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < sb_min] = 0.0
