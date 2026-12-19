@@ -20,10 +20,11 @@ EDGES = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 16.001])
 NB = len(EDGES) - 1
 CELL = ac.new_x(np.arange(ac.N_NEW))
 N_BUCKET, N_STATE = 4, 12
-# 生产默认 (2026-12-19): v5c —— 修完 Flick 双瓣 (全库 368153→348128 音) 后按 v5b 配方重训 + state 校准表 v5cs_bundle.npz; 45 首新门 1.000。
+# 生产默认 (2026-12-19): v5d —— 修完 Flick 双瓣后: 新 feel_real + 重建 diff_chunks(新 mu/sd) + 重训 + sweep 校准表 v5ds_bundle.npz; own 曲风表 45 首新门 1.000。
+# (v5c = 老 mu/sd 版, 同口径 own 表 45 首新门 0.977; v5b 更旧, 数据带 Flick 假音)
 # 旧版: v5b + v5bs_bundle.npz (数据带 Flick 假音); 更旧: ar_v3.pt + v3s_bundle.npz (v3 过拟合, 测试块 CE 4.85)
-RATIO_PATH = os.path.join(dc.W, 'models', 'v5cs_bundle.npz')
-CKPT_PATH = os.path.join(dc.W, 'models', 'ar_v5c.pt')
+RATIO_PATH = os.path.join(dc.W, 'models', 'v5ds_bundle.npz')
+CKPT_PATH = os.path.join(dc.W, 'models', 'ar_v5d.pt')
 
 
 def fam_of_tokens():
@@ -40,7 +41,7 @@ DRAG0 = np.zeros(ac.V, int); DRAG1 = np.ones(ac.V, int)
 
 
 def load(ckpt=None):
-    """默认 CKPT_PATH (生产: models/ar_v5b.pt); 环境变量 AR_MODEL 或 ckpt 可指定别的检查点。"""
+    """默认 CKPT_PATH (生产: models/ar_v5d.pt); 环境变量 AR_MODEL 或 ckpt 可指定别的检查点。"""
     p = ckpt or os.environ.get('AR_MODEL') or CKPT_PATH
     if not os.path.exists(p): p = os.path.join(dc.W, 'tmp', 'ar_v3.pt')
     return ac.load_ar(p)
