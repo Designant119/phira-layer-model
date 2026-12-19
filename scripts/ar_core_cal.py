@@ -143,7 +143,7 @@ def token_positions(i, xs, ctx_x, ref_x):
 
 
 def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=None, return_fam=False, min_repeat_ms=0.0, ms_per_beat=None,
-                     min_tapgap_ms=0.0, tap_sep_ms=230.0, tap_sep_grid=1.0, same_beat_mask=True, sb_min=2.0):
+                     min_tapgap_ms=0.0, tap_sep_ms=230.0, tap_sep_grid=1.0, same_beat_mask=True, sb_min=3.0):
     """b: beats, t: 类型码 (Tap0/Drag1/Hold2/Flick3)。style: 原始 6 维曲风; z_seq: 可选的逐 note 标准化曲风 (覆盖 style)。
     返回位置 x (格); return_fam=True 时再返回逐 note 的 token 家族。calib=None 时退化为未校准的 v3。"""
     z_song = standardize(style, ck); b = np.asarray(b, float); t = np.asarray(t, int)
@@ -169,6 +169,7 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                 if i < ac.N_LAG: logits[ac.LAG0 + i: ac.LAG0 + ac.N_LAG] = -1e9
                 logits[ac.REF0: ac.REF0 + ac.N_REF * ac.N_OFF][np.repeat(~ref_ok[i], ac.N_OFF)] = -1e9
                 p = np.exp(logits - logits.max())
+                p_sb_save = None
                 if i >= 1 or ctx_ok[-1]:
                     prev = xs[i - 1] if i >= 1 else ctx_x[-1]
                     xt = token_positions(i, xs, ctx_x, ref_x)
@@ -176,10 +177,14 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                     if calib is not None:
                         p = p * calib.mult(ls.index(), bk, DRAG1 if (g >= 1 and t[g] == 1 and t[g - 1] == 1) else DRAG0, bin_of(np.abs(xt - prev)))
                     # 同拍最小间距 (2026-12-19 修完 Flick 双瓣后重算): 全库 50199 对同拍相邻里 <1.5 格只有 57 对 (0.11%), <2 格 351 对 (0.7%),
-                    # 最近 1.74 格; 原 sb_min=0.75 是照污染数据 (把 Flick 一分为二) 定的。模型仍偏挤, 按 2 格屏蔽落在本拍已有 note ±2 格内的 token。
+                    # 最近 1.74 格; 原 sb_min=0.75 是照污染数据 (把 Flick 一分为二) 定的。sb_min=2.0 时同拍对还会挤在 2–3 格 (bench 392 对, 真谱 23 对);
+                    # 提到 3.0 后 bench 0 对落在 2–3 格, 3-4 格/≥4 格 与真谱同形; 45 首新门 1.000 (dxmed 3.75 vs 真谱 3.70)。
+                    p_sb_save = None
                     if same_beat_mask and g >= 1 and abs(b[g] - b[g - 1]) <= 1e-9:      # same_beat_mask=False 用于检验「模型自己学会了没有」
                         same = [xs[q] for q in range(i) if abs(b[s + q] - b[g]) <= 1e-9] + [out[j] for j in range(max(0, s - 4), s) if abs(b[j] - b[g]) <= 1e-9]
-                        if same: p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < sb_min] = 0.0
+                        if same:
+                            p_sb_save = p.copy()        # 兜底: sb_min 太宽把候选全屏蔽时 (高密同拍多押) 退回屏蔽前
+                            p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < sb_min] = 0.0
                     # 可选 (min_repeat_ms > 0): 最近 G 毫秒内用过的位置, ±0.75 格内不再落 note —— 「同位置至少隔 G 毫秒」。
                     # 真谱自己有 22% 的同位置重复不足 230ms, 所以只作可选项。时间单调, 往回扫到超出 G 为止。
                     if min_repeat_ms > 0 and ms_per_beat is not None and g >= 1:
@@ -204,6 +209,7 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                         if near:
                             dmin = np.abs(xt[None, :] - np.asarray(near)[:, None]).min(0)
                             p[(dmin >= 0.15) & (dmin < tap_sep_grid)] = 0.0
+                if p_sb_save is not None and not (p.sum() > 0): p = p_sb_save
                 p /= p.sum(); tok = int(rng.choice(ac.V, p=p))
                 toks[i] = tok; xs[i] = ac.resolve(i, tok, xs, ctx_x, ref_x); fam[g] = ac.token_family(tok)
                 if ls is not None and g >= 1: ls.push(out[g - 1], xs[i], bool(abs(b[g] - b[g - 1]) <= 1e-9))
