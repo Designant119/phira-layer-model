@@ -306,8 +306,9 @@ def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, 
     tag = 'v6' if style8 else 'v5'; n_style = 8 if style8 else SB
     if diffs: tag += '_' + ''.join(sorted(diffs))        # 只训指定难度时用独立缓存, 不覆盖全量缓存
     out = out or os.path.join(dc.W, 'models', f'ar_{tag}.pt')
-    Dtr = build_chunks(('train',), mirror, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}_train{int(mirror)}.npz'), style8=style8, diffs=diffs)
-    Dva = build_chunks(('val',), False, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}_val.npz'), style8=style8, diffs=diffs)
+    sfx = f'_L{L}' if L != 16 else ''
+    Dtr = build_chunks(('train',), mirror, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}{sfx}_train{int(mirror)}.npz'), style8=style8, diffs=diffs)
+    Dva = build_chunks(('val',), False, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}{sfx}_val.npz'), style8=style8, diffs=diffs)
     table = style_table_full(style8, Dtr[9])     # 采样用曲风表: 训练曲 + 验证曲, 顺序同 v3 的表 (测试曲不进)
     print(f"训练块 {len(Dtr[0])} (镜像={mirror}), 验证块 {len(Dva[0])}, 曲风 {n_style} 维, 采样曲风表 {len(table)} 条; dropout {dropout}, wd {wd}"
           + (f"; drag 缺失填充值 {np.round(Dtr[9], 3).tolist()}" if style8 else ''), flush=True)
