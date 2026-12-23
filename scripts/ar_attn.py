@@ -182,7 +182,7 @@ def _eval_attn(model, songs, batch=2):
 
 
 def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=256, heads=4, layers=4,
-               seed=0, out=None, eval_every=500, log_every=25, threads=2, max_song=None, save_last=True, resume=None, grad_ckpt=False):
+               seed=0, out=None, eval_every=500, log_every=25, threads=2, max_song=None, save_last=True, resume=None, grad_ckpt=False, mirror=False):
     torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
     out = out or os.path.join(dc.W, 'models', 'ar_attn.pt')
     z = np.load(os.path.join(dc.W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
@@ -191,6 +191,13 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
     trc, va, te = ac.split3([c['file'] for c in charts])
     t0 = time.time()
     tr = [dict(file=c['file'], diff=c['diff'], **song_features(c, mu, sd)) for c in charts if c['file'] in trc]
+    if mirror:      # 左右镜像增强: x→-x, 同拍内重排; 曲风不变, 特征/标签重算 (v5d 靠的就是它)
+        trm = []
+        for c in charts:
+            if c['file'] in trc:
+                cm = dict(x=-np.asarray(c['x'], float), b=c['b'], t=c['t'])
+                trm.append(dict(file=c['file'] + '#M', diff=c['diff'], **song_features(cm, mu, sd)))
+        tr = tr + trm
     va = [dict(file=c['file'], diff=c['diff'], **song_features(c, mu, sd)) for c in charts if c['file'] in va]
     if max_song: tr = sorted(tr, key=lambda s: len(s['y']))[:max_song]; va = sorted(va, key=lambda s: len(s['y']))[:2]
     print(f'设备: {DEV}; 训练曲 {len(tr)} (总音 {sum(len(s["y"]) for s in tr)}), 验证曲 {len(va)}; 特征 {F_DIM} 维; 建特征 {time.time()-t0:.0f}s', flush=True)
@@ -319,7 +326,7 @@ def _cmd_smoke(args):
 def _cmd_train(args):
     train_attn(steps=args.steps, B=args.batch, lr=args.lr, lr_min=args.lr_min, wd=args.wd, dropout=args.dropout,
                d=args.d, heads=args.heads, layers=args.layers, seed=args.seed, out=args.out,
-               eval_every=args.eval_every, log_every=args.log_every, threads=args.threads, resume=args.resume, grad_ckpt=args.grad_ckpt)
+               eval_every=args.eval_every, log_every=args.log_every, threads=args.threads, resume=args.resume, grad_ckpt=args.grad_ckpt, mirror=args.mirror)
 
 
 def _cmd_sample(args):
@@ -350,7 +357,7 @@ if __name__ == '__main__':
     s2.add_argument('--d', type=int, default=256); s2.add_argument('--heads', type=int, default=4); s2.add_argument('--layers', type=int, default=4)
     s2.add_argument('--seed', type=int, default=0); s2.add_argument('--out', default=os.path.join(dc.W, 'models', 'ar_attn.pt'))
     s2.add_argument('--eval_every', type=int, default=500); s2.add_argument('--log_every', type=int, default=25)
-    s2.add_argument('--threads', type=int, default=2); s2.add_argument('--resume', default=None); s2.add_argument('--grad_ckpt', action='store_true')
+    s2.add_argument('--threads', type=int, default=2); s2.add_argument('--resume', default=None); s2.add_argument('--grad_ckpt', action='store_true'); s2.add_argument('--mirror', action='store_true')
     s2.set_defaults(fn=_cmd_train)
     s3 = sub.add_parser('sample')
     s3.add_argument('--ckpt', default=os.path.join(dc.W, 'models', 'ar_attn.pt')); s3.add_argument('--song', default='DerSchneid')
