@@ -140,9 +140,9 @@ class AttnChartModel(nn.Module):
         return self.head(self.ln(self.drop(x))), tuple(new)
 
 
-def save_attn(path, model, step, val, mu, sd, style_table=None):
-    torch.save(dict(kind='attn', state=model.state_dict(), d=model.d, heads=model.heads, layers=model.layers,
-                    dropout=model.dropout, feat_dim=model.feat_dim, step=step, val=val,
+def save_attn(path, model, ema, step, val, mu, sd, style_table=None):
+    torch.save(dict(kind='attn', state=model.state_dict(), ema=ema.state_dict(), d=model.d, heads=model.heads,
+                    layers=model.layers, dropout=model.dropout, feat_dim=model.feat_dim, step=step, val=val,
                     mu=np.asarray(mu), sd=np.asarray(sd),
                     style_table=style_table if style_table is not None else []), path)
 
@@ -150,7 +150,7 @@ def save_attn(path, model, step, val, mu, sd, style_table=None):
 def load_attn(path, dev=None):
     ck = torch.load(path, map_location='cpu', weights_only=False)
     m = AttnChartModel(ck['feat_dim'], ck['d'], ck['heads'], ck['layers'], ck.get('dropout', 0.0), max_len=8192)
-    m.load_state_dict(ck['state']); m.eval(); m.to(dev or DEV); return m, ck
+    m.load_state_dict(ck['ema'] if 'ema' in ck else ck['state']); m.eval(); m.to(dev or DEV); return m, ck
 
 
 # ------------------------------------------------------------------ 训练
@@ -176,7 +176,7 @@ def _eval_attn(model, songs, batch=2):
 
 
 def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=256, heads=4, layers=4,
-               seed=0, out=None, eval_every=500, log_every=25, threads=2, max_song=None, save_last=True):
+               seed=0, out=None, eval_every=500, log_every=25, threads=2, max_song=None, save_last=True, resume=None):
     torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
     out = out or os.path.join(dc.W, 'models', 'ar_attn.pt')
     z = np.load(os.path.join(dc.W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
@@ -195,7 +195,13 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min)
     best = (float('inf'), 0); run = acc = 0.0; tt = time.time()
     print(f'参数 {sum(p.numel() for p in model.parameters()):,}', flush=True)
-    for step in range(1, steps + 1):
+    start_step = 0
+    if resume and os.path.exists(resume):
+        ck0 = torch.load(resume, map_location='cpu', weights_only=False)
+        model.load_state_dict(ck0['state']); ema.load_state_dict(ck0['ema']); start_step = int(ck0.get('step', 0)); best = (float('inf'), start_step)
+        for _ in range(start_step): sched.step()
+        print(f'续跑: 从 {resume} 载入 step {start_step} 继续到 {steps}', flush=True)
+    for step in range(start_step + 1, steps + 1):
         ss = [tr[int(np.random.randint(len(tr)))] for _ in range(B)]
         f, pt, y, msk = _pad_batch(ss)
         f = torch.from_numpy(f).to(DEV); pt = torch.from_numpy(pt).to(DEV); y = torch.from_numpy(y).to(DEV); msk = torch.from_numpy(msk).to(DEV)
@@ -211,10 +217,10 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
             ev = _eval_attn(ema, va)
             print(f'  >> step {step} 验证 (EMA): CE {ev["ce"]:.3f} top1 {ev["top1"]:.3f}', flush=True)
             if ev['ce'] < best[0]:
-                best = (ev['ce'], step); save_attn(out, ema, step, ev, mu, sd)
+                best = (ev['ce'], step); save_attn(out, model, ema, step, ev, mu, sd)
                 print(f'     saved {out} (best CE {best[0]:.3f})', flush=True)
     if save_last:
-        save_attn(out + '.last.pt', model, steps, ev, mu, sd)
+        save_attn(out + '.last.pt', model, ema, steps, ev, mu, sd)
     print(f'最佳验证 CE {best[0]:.3f} @ {best[1]} → {out}; 用时 {time.time()-t0:.0f}s', flush=True)
     return out
 
@@ -306,7 +312,7 @@ def _cmd_smoke(args):
 def _cmd_train(args):
     train_attn(steps=args.steps, B=args.batch, lr=args.lr, lr_min=args.lr_min, wd=args.wd, dropout=args.dropout,
                d=args.d, heads=args.heads, layers=args.layers, seed=args.seed, out=args.out,
-               eval_every=args.eval_every, log_every=args.log_every, threads=args.threads)
+               eval_every=args.eval_every, log_every=args.log_every, threads=args.threads, resume=args.resume)
 
 
 def _cmd_sample(args):
@@ -337,7 +343,7 @@ if __name__ == '__main__':
     s2.add_argument('--d', type=int, default=256); s2.add_argument('--heads', type=int, default=4); s2.add_argument('--layers', type=int, default=4)
     s2.add_argument('--seed', type=int, default=0); s2.add_argument('--out', default=os.path.join(dc.W, 'models', 'ar_attn.pt'))
     s2.add_argument('--eval_every', type=int, default=500); s2.add_argument('--log_every', type=int, default=25)
-    s2.add_argument('--threads', type=int, default=2)
+    s2.add_argument('--threads', type=int, default=2); s2.add_argument('--resume', default=None)
     s2.set_defaults(fn=_cmd_train)
     s3 = sub.add_parser('sample')
     s3.add_argument('--ckpt', default=os.path.join(dc.W, 'models', 'ar_attn.pt')); s3.add_argument('--song', default='DerSchneid')
