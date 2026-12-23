@@ -298,7 +298,7 @@ def eval_chunks(model, D, batch=256):
 
 
 def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, mirror=True, hidden=512, seed=0,
-                 out=None, eval_every=1000, log_every=250, style8=False, n_layers=2, threads=2, diffs=None):
+                 out=None, eval_every=1000, log_every=250, style8=False, n_layers=2, threads=2, diffs=None, resume=None):
     """v5/v6 训练: 镜像增强 + dropout + AdamW 权重衰减; 每 eval_every 步在验证曲的块上评估 EMA 权重, 只存验证 CE 最低的检查点。
     style8=True (v6): 曲风 8 维 (6 维 + drag 步长中位 + drag 同列率); 检查点记 n_style / fill, 采样曲风表 = 训练曲 + 验证曲。
     n_layers: ARModel 隐层数 (2 = 旧结构, 记入检查点); threads: torch 线程数。"""
@@ -318,7 +318,13 @@ def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd); lossf = nn.CrossEntropyLoss()
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min)
     best = (float('inf'), 0); t0 = time.time(); run = acc = 0.0; last = (float('nan'), float('nan')); ev = dict(ce=float('nan'), top1=float('nan'), mate=float('nan'))
-    for step in range(1, steps + 1):
+    start_step = 0
+    if resume and os.path.exists(resume):
+        ck0 = torch.load(resume, map_location='cpu', weights_only=False)
+        model.load_state_dict(ck0['state']); ema.load_state_dict(ck0['ema']); start_step = int(ck0.get('step', 0)); best = (float('inf'), start_step)
+        for _ in range(start_step): sched.step()      # 跳过已跑步数的学习率
+        print(f'续跑: 从 {resume} 载入 step {start_step} (val CE {ck0.get("val", {}).get("ce", float("nan")):.3f}) 继续到 {steps} 步', flush=True)
+    for step in range(start_step + 1, steps + 1):
         idx = torch.from_numpy(np.random.randint(0, N, B)); y = Yt[idx]; valid = (y >= 0).float(); xr = Xt[idx] * valid
         logits = model(Ct[idx], y, xr, valid, RXt[idx], RKt[idx])
         loss = lossf(logits.reshape(-1, V), y.clamp(min=0).reshape(-1))
