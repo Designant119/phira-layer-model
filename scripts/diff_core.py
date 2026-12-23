@@ -40,7 +40,8 @@ def chunk_cond(x, b, t, RF, CF, s, style):
         if k >= 0: ctx[j] = CF[k]
     hist = np.zeros(NB, np.float32); hflag = 0.0
     if s > 0:
-        w = x[max(0, s - HW):s]; idx = np.clip(((w + 8.0) // 0.5).astype(int), 0, NB - 1)
+        w = x[max(0, s - HW):s] if HW > 0 else x[:s]   # HW=0 → 全曲 (从曲头到当前的全部位置)
+        idx = np.clip(((w + 8.0) // 0.5).astype(int), 0, NB - 1)
         hist = np.bincount(idx, minlength=NB) / len(w); hflag = 1.0
     return np.concatenate([R.ravel(), ctx.ravel(), [hflag], hist, style]).astype(np.float32)
 
