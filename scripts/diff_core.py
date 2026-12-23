@@ -8,8 +8,10 @@ import sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from feel_metrics import TYPES, TNAMES, order, song_traits, split_songs, load_charts
 
 W = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-L = int(os.environ.get('AR_L', '16'))   # 块长 (2026-12-22: 可用环境变量 AR_L 覆盖做长块实验, 默认 16 = 旧生产)
-C, HW, NB, SB, T = 12, 64, 32, 6, 100
+L = int(os.environ.get('AR_L', '16'))     # 块长 (节奏窗 / 一次生成的音数); 2026-12-22 起可由环境变量覆盖, 默认 16 = 旧生产
+C = int(os.environ.get('AR_C', '12'))     # 上文位置上下文条数 (前 C 条 note 的 x/类型/拍距...)
+HW = int(os.environ.get('AR_HW', '64'))   # 位置直方图回看条数
+NB, SB, T = 32, 6, 100
 COND_DIM = L * 8 + C * 8 + 1 + NB + SB
 
 

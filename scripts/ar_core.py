@@ -10,10 +10,10 @@
 import os, sys, time, numpy as np, pandas as pd, torch, torch.nn as nn
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import diff_core as dc
-from diff_core import L, C, NB, SB, COND_DIM, chunk_cond, rhythm_feats, ctx_feats
+from diff_core import L, C, HW, NB, SB, COND_DIM, chunk_cond, rhythm_feats, ctx_feats
 from feel_metrics import song_traits, song_traits8
 
-N_LAG, N_REF, N_OFF, N_REL, N_NEW, NEW_W, EMB, STEP_EMB = 8, 4, 17, 24, 64, 0.25, 16, 16
+N_LAG, N_REF, N_OFF, N_REL, N_NEW, NEW_W, EMB, STEP_EMB = 8, int(os.environ.get('AR_REF', '4')), 17, 24, 64, 0.25, 16, 16   # N_REF: 同节奏先例条数, AR_REF 可覆盖
 CTX0, LAG0, REF0, REL0, NEW0 = 0, C, C + N_LAG, C + N_LAG + N_REF * N_OFF, C + N_LAG + N_REF * N_OFF + N_REL
 V = NEW0 + N_NEW
 DIN = COND_DIM + L * (EMB + 2) + STEP_EMB + 2 * N_REF
@@ -306,7 +306,7 @@ def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, 
     tag = 'v6' if style8 else 'v5'; n_style = 8 if style8 else SB
     if diffs: tag += '_' + ''.join(sorted(diffs))        # 只训指定难度时用独立缓存, 不覆盖全量缓存
     out = out or os.path.join(dc.W, 'models', f'ar_{tag}.pt')
-    sfx = f'_L{L}' if L != 16 else ''
+    sfx = '' if (L == 16 and C == 12 and HW == 64 and N_REF == 4) else f'_L{L}_C{C}_H{HW}_R{N_REF}'
     Dtr = build_chunks(('train',), mirror, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}{sfx}_train{int(mirror)}.npz'), style8=style8, diffs=diffs)
     Dva = build_chunks(('val',), False, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}{sfx}_val.npz'), style8=style8, diffs=diffs)
     table = style_table_full(style8, Dtr[9])     # 采样用曲风表: 训练曲 + 验证曲, 顺序同 v3 的表 (测试曲不进)
