@@ -13,6 +13,8 @@ import diff_core as dc
 from diff_core import L, C, HW, NB, SB, COND_DIM, chunk_cond, rhythm_feats, ctx_feats
 from feel_metrics import song_traits, song_traits8
 
+DEV = torch.device(os.environ.get('AR_DEVICE') or ('cuda' if torch.cuda.is_available() else 'cpu'))   # 有卡用卡, 无卡回 CPU; AR_DEVICE=cpu 可强制 CPU
+
 N_LAG, N_REF, N_OFF, N_REL, N_NEW, NEW_W, EMB, STEP_EMB = 8, int(os.environ.get('AR_REF', '4')), 17, 24, 64, 0.25, 16, 16   # N_REF: 同节奏先例条数, AR_REF 可覆盖
 CTX0, LAG0, REF0, REL0, NEW0 = 0, C, C + N_LAG, C + N_LAG + N_REF * N_OFF, C + N_LAG + N_REF * N_OFF + N_REL
 V = NEW0 + N_NEW
@@ -154,7 +156,7 @@ def train_ar(steps=30000, B=48, lr=1e-3, hidden=512, seed=0, out=None, log_every
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min) if lr_min > 0 else None
     t0 = time.time(); run = acc = 0.0
     for step in range(1, steps + 1):
-        idx = torch.from_numpy(np.random.randint(0, N, B)); y = Yt[idx]; valid = (y >= 0).float(); xr = Xt[idx] * valid
+        idx = torch.from_numpy(np.random.randint(0, N, B)).to(DEV); y = Yt[idx]; valid = (y >= 0).float(); xr = Xt[idx] * valid
         logits = model(Ct[idx], y, xr, valid, RXt[idx], RKt[idx])
         loss = lossf(logits.reshape(-1, V), y.clamp(min=0).reshape(-1))
         opt.zero_grad(); loss.backward(); opt.step()
@@ -173,17 +175,17 @@ def train_ar(steps=30000, B=48, lr=1e-3, hidden=512, seed=0, out=None, log_every
 def load_ar(path=None, use_ema=True):
     path = path or os.path.join(dc.W, 'tmp', 'ar_model.pt')
     ck = torch.load(path, map_location='cpu', weights_only=False)
-    m = ARModel(ck['hidden'], ck.get('n_ref', N_REF), ck.get('dropout', 0.0), ck.get('n_style', SB), ck.get('n_layers', 2)); m.load_state_dict(ck['ema'] if use_ema else ck['state']); m.eval(); return m, ck
+    m = ARModel(ck['hidden'], ck.get('n_ref', N_REF), ck.get('dropout', 0.0), ck.get('n_style', SB), ck.get('n_layers', 2)); m.load_state_dict(ck['ema'] if use_ema else ck['state']); m.eval(); m.to(DEV); return m, ck
 
 
 def sample_chunk_ar(model, cond, ctx_x, ctx_ok, ref_x, ref_ok, m, rng, temp=1.0):
     """块内逐条采样。ref_x/ref_ok [L,n_ref]: 同节奏先例的位置 (格) 与有效位。返回位置 (格) 与 token"""
-    cond_t = torch.from_numpy(cond)[None]; toks = np.full(L, -1, int); xs = np.zeros(L); n_ref = model.n_ref
+    cond_t = torch.from_numpy(cond)[None].to(DEV); toks = np.full(L, -1, int); xs = np.zeros(L); n_ref = model.n_ref
     with torch.no_grad():
         for i in range(m):
-            y = torch.from_numpy(toks)[None]; valid = torch.from_numpy((toks >= 0).astype(np.float32))[None]
-            rx = torch.from_numpy(ref_x[:, :n_ref] / 8.0)[None].float(); rk = torch.from_numpy(ref_ok[:, :n_ref].astype(np.float32))[None]
-            logits = model(cond_t, y, torch.from_numpy(xs / 8.0)[None].float(), valid, rx, rk)[0, i].numpy() / temp
+            y = torch.from_numpy(toks)[None].to(DEV); valid = torch.from_numpy((toks >= 0).astype(np.float32))[None].to(DEV)
+            rx = torch.from_numpy(ref_x[:, :n_ref] / 8.0)[None].float().to(DEV); rk = torch.from_numpy(ref_ok[:, :n_ref].astype(np.float32))[None].to(DEV)
+            logits = model(cond_t, y, torch.from_numpy(xs / 8.0)[None].float().to(DEV), valid, rx, rk)[0, i].cpu().numpy() / temp
             logits[CTX0: CTX0 + C][~ctx_ok] = -1e9
             if i < N_LAG: logits[LAG0 + i: LAG0 + N_LAG] = -1e9
             logits[REF0: REF0 + n_ref * N_OFF][np.repeat(~ref_ok[i, :n_ref], N_OFF)] = -1e9
@@ -281,11 +283,11 @@ def eval_chunks(model, D, batch=256):
     ce = hit = tot = mt = mh = 0.0
     with torch.no_grad():
         for s in range(0, N, batch):
-            x0 = torch.from_numpy(X[s:s + batch]); v = torch.from_numpy(Vd[s:s + batch]); y = torch.from_numpy(Y[s:s + batch])
-            lg = model(torch.from_numpy(Cd[s:s + batch]), y, x0 * v, v, torch.from_numpy(RX[s:s + batch]), torch.from_numpy(RK[s:s + batch]))
-            vv = (v.reshape(-1) > 0).numpy(); yn = y.numpy()
-            ce += float((nn.functional.cross_entropy(lg.reshape(-1, V), y.clamp(min=0).reshape(-1), reduction='none') * torch.from_numpy(vv)).sum())
-            pred = lg.argmax(-1).numpy(); hit += float(((pred == yn) & vv.reshape(pred.shape)).sum()); tot += float(vv.sum())
+            x0 = torch.from_numpy(X[s:s + batch]).to(DEV); v = torch.from_numpy(Vd[s:s + batch]).to(DEV); y = torch.from_numpy(Y[s:s + batch]).to(DEV)
+            lg = model(torch.from_numpy(Cd[s:s + batch]).to(DEV), y, x0 * v, v, torch.from_numpy(RX[s:s + batch]).to(DEV), torch.from_numpy(RK[s:s + batch]).to(DEV))
+            vv = (v.reshape(-1) > 0).cpu().numpy(); yn = y.cpu().numpy()
+            ce += float((nn.functional.cross_entropy(lg.reshape(-1, V), y.clamp(min=0).reshape(-1), reduction='none') * torch.from_numpy(vv).to(DEV)).sum().cpu())
+            pred = lg.argmax(-1).cpu().numpy(); hit += float(((pred == yn) & vv.reshape(pred.shape)).sum()); tot += float(vv.sum())
             sb = Cd[s:s + batch][:, :L * 8].reshape(-1, L, 8)[:, :, 5] > 0.5
             for bi in range(len(pred)):
                 ctx_x, _ = ctx_from_cond(Cd[s + bi])
@@ -303,6 +305,7 @@ def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, 
     style8=True (v6): 曲风 8 维 (6 维 + drag 步长中位 + drag 同列率); 检查点记 n_style / fill, 采样曲风表 = 训练曲 + 验证曲。
     n_layers: ARModel 隐层数 (2 = 旧结构, 记入检查点); threads: torch 线程数。"""
     torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
+    print(f"设备: {DEV}" + (f" ({torch.cuda.get_device_name(0)})" if DEV.type == 'cuda' else ''), flush=True)
     tag = 'v6' if style8 else 'v5'; n_style = 8 if style8 else SB
     if diffs: tag += '_' + ''.join(sorted(diffs))        # 只训指定难度时用独立缓存, 不覆盖全量缓存
     out = out or os.path.join(dc.W, 'models', f'ar_{tag}.pt')
@@ -312,8 +315,8 @@ def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, 
     table = style_table_full(style8, Dtr[9])     # 采样用曲风表: 训练曲 + 验证曲, 顺序同 v3 的表 (测试曲不进)
     print(f"训练块 {len(Dtr[0])} (镜像={mirror}), 验证块 {len(Dva[0])}, 曲风 {n_style} 维, 采样曲风表 {len(table)} 条; dropout {dropout}, wd {wd}"
           + (f"; drag 缺失填充值 {np.round(Dtr[9], 3).tolist()}" if style8 else ''), flush=True)
-    Xt, Ct, Vt, Yt, RXt, RKt = (torch.from_numpy(a) for a in Dtr[:6]); N = len(Xt)
-    model = ARModel(hidden, N_REF, dropout, n_style, n_layers); ema = ARModel(hidden, N_REF, dropout, n_style, n_layers); ema.load_state_dict(model.state_dict())
+    Xt, Ct, Vt, Yt, RXt, RKt = (torch.from_numpy(a).to(DEV) for a in Dtr[:6]); N = len(Xt)
+    model = ARModel(hidden, N_REF, dropout, n_style, n_layers).to(DEV); ema = ARModel(hidden, N_REF, dropout, n_style, n_layers).to(DEV); ema.load_state_dict(model.state_dict())
     for p in ema.parameters(): p.requires_grad_(False)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd); lossf = nn.CrossEntropyLoss()
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min)
@@ -325,7 +328,7 @@ def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, 
         for _ in range(start_step): sched.step()      # 跳过已跑步数的学习率
         print(f'续跑: 从 {resume} 载入 step {start_step} (val CE {ck0.get("val", {}).get("ce", float("nan")):.3f}) 继续到 {steps} 步', flush=True)
     for step in range(start_step + 1, steps + 1):
-        idx = torch.from_numpy(np.random.randint(0, N, B)); y = Yt[idx]; valid = (y >= 0).float(); xr = Xt[idx] * valid
+        idx = torch.from_numpy(np.random.randint(0, N, B)).to(DEV); y = Yt[idx]; valid = (y >= 0).float(); xr = Xt[idx] * valid
         logits = model(Ct[idx], y, xr, valid, RXt[idx], RKt[idx])
         loss = lossf(logits.reshape(-1, V), y.clamp(min=0).reshape(-1))
         opt.zero_grad(); loss.backward(); opt.step(); sched.step()

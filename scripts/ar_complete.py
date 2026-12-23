@@ -34,13 +34,13 @@ def complete_chart(model, ck, b, t, xt, K, style, calib, topk=1, look=0, lam=1.0
         m_ = min(ac.L, n - s)
         CF = dc.ctx_feats(out, b, t); cond = dc.chunk_cond(out, b, t, RF, CF, s, z)
         ctx_x, ctx_ok = ac.ctx_from_cond(cond); ref_x, ref_ok = acc.refs_block(out, refs, s, m_)
-        cond_t = torch.from_numpy(cond)[None]; toks = np.full(ac.L, -1, int); xs = np.zeros(ac.L)
+        cond_t = torch.from_numpy(cond)[None].to(ac.DEV); toks = np.full(ac.L, -1, int); xs = np.zeros(ac.L)
 
         def logp(i):
             g = s + i
-            y = torch.from_numpy(toks)[None]; valid = torch.from_numpy((toks >= 0).astype(np.float32))[None]
-            rx = torch.from_numpy(ref_x / 8.0)[None].float(); rk = torch.from_numpy(ref_ok.astype(np.float32))[None]
-            logits = model(cond_t, y, torch.from_numpy(xs / 8.0)[None].float(), valid, rx, rk)[0, i].numpy()
+            y = torch.from_numpy(toks)[None].to(ac.DEV); valid = torch.from_numpy((toks >= 0).astype(np.float32))[None].to(ac.DEV)
+            rx = torch.from_numpy(ref_x / 8.0)[None].float().to(ac.DEV); rk = torch.from_numpy(ref_ok.astype(np.float32))[None].to(ac.DEV)
+            logits = model(cond_t, y, torch.from_numpy(xs / 8.0)[None].float().to(ac.DEV), valid, rx, rk)[0, i].cpu().numpy()
             logits[ac.CTX0: ac.CTX0 + ac.C][~ctx_ok] = -1e9
             if i < ac.N_LAG: logits[ac.LAG0 + i: ac.LAG0 + ac.N_LAG] = -1e9
             logits[ac.REF0: ac.REF0 + ac.N_REF * ac.N_OFF][np.repeat(~ref_ok[i], ac.N_OFF)] = -1e9
