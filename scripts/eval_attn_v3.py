@@ -15,7 +15,7 @@ def evaluate(ckpt, batch=2, limit=None):
     charts = dc.load_charts(os.path.join(A.dc.W, 'step3_notes_dedup.csv'))
     for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
     trc, va, te = ac.split3([c['file'] for c in charts])
-    use_sec = (getattr(m, 'feat_ver', A.FEAT_V3) == A.FEAT_V4) or (m.feat_dim > A.BASE_F_DIM)
+    use_sec = (getattr(m, 'feat_ver', A.FEAT_V3) == A.FEAT_VER) or (m.feat_dim > A.BASE_F_DIM)
     feat_ver = getattr(m, 'feat_ver', A.FEAT_V3)
     songs = []
     for c in charts:
