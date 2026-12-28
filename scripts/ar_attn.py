@@ -6,9 +6,8 @@
   - 仍是同一个 176 词的位置写法 (token) 词表: 标签用 ar_core.encode_chunk 按 16 音一块编码 (与 v5 完全同口径);
   - 采样时的掩码/规则 (ctx/lag/ref 合法位, 边界 ±7.9, 同拍最小间距 sb_min, 校准表) 与 sample_chart_cal 一致。
 
-每个位置 i 的 v4 输入特征 (F_DIM=170, 另加 16 维“上一条 token 嵌入”; v3 旧权重仍按 feat_ver=3 兼容):
-  节奏窗  : 往后看 RHY_N=8 个音 × (4 type one-hot + 拍距/4)             = 40
-  小节相位: 当前音 sin/cos                                             = 2
+每个位置 i 的 v4 输入特征 (F_DIM=160, 另加 16 维“上一条 token 嵌入”; v3 旧权重仍按 feat_ver=3 兼容):
+  未来type: 往后看 TYPE_N=8 个音 × 4 type one-hot                        = 32
   近8步走位: 过去最多 8 步 dx/8 (不含当前待预测步, 从旧到新)           = 8
   过去8音  : type one-hot (从旧到新)                                    = 32
   乐段sec  : 过去 8/32 音统计 + type 占比/同类型同列率                   = 24
@@ -17,8 +16,8 @@
   refs     : 同节奏先例 4 条 位置/8 + 有效位                            = 8
   prev_x/8, prev_valid                                                   = 2
   step_in_chunk: (i % 16) one-hot                                        = 16
-→ 再拼接 16 维上一条 token 嵌入, 加当前 type 嵌入; Linear(186→d) → N 层因果 Transformer → 分 type 输出头 (176 词)
-v4 把 v3 的 16 音×8=128 维节奏大窗砍到 42 维, 容量让给位置历史/type 连续性/乐段状态.
+→ 再拼接 16 维上一条 token 嵌入, 加当前 type 嵌入; Linear(176→d) → N 层因果 Transformer → 分 type 输出头 (176 词)
+v4 已不喂拍距和小节相位, 未来只看 8 个音的 type; 容量全部给位置历史/type 连续性/乐段状态.
 
 用法:
   python3 scripts/ar_attn.py smoke                       # CPU 小尺寸冒烟 (训练 + 采样)
@@ -44,17 +43,15 @@ SEC_DIM = 24                                                    # 局部乐段�
 FEAT_VER = 4                                                    # v4: 节奏只当小提示, 强化位置历史/type/连续走向
 FEAT_V3 = 3
 F_DIM_V3 = BASE_F_DIM + SEC_DIM                                 # 216 (v3 权重兼容)
-# v4 特征块 (2026-12-27): 节奏窗口从 16 音 ×8=128 压到 8 音 ×5 + 小节相位 2 = 42 维,
+# v4 特征块 (2026-12-28): 未来只看 8 个音的 type one-hot, 不喂任何拍距/小节相位;
 # 省下来的容量给"近 8 步走位 8 维 + 过去 8 音 type 32 维", 重心挪到位置历史/乐段/type 连续性.
-RHY_N = 8                                                       # 往后看 8 个音的节奏/type
-RHY_PER = 5                                                     # 4 type one-hot + 拍距/4
-RHY_DIM = RHY_N * RHY_PER                                       # 40
-PHASE_DIM = 2                                                   # 当前音小节相位 sin/cos
+TYPE_N = 8                                                      # 往后看 8 个音的 type
+TYPE_DIM = TYPE_N * 4                                           # 32
 TRAJ_N = 8                                                      # 最近 8 步相对走位 dx/8
 TRAJ_DIM = TRAJ_N                                               # 8
 PAST_N = 8                                                      # 过去 8 个音的 type one-hot
 PAST_TYPE_DIM = PAST_N * 4                                      # 32
-F_DIM = RHY_DIM + PHASE_DIM + TRAJ_DIM + PAST_TYPE_DIM + SEC_DIM + 6 + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 170
+F_DIM = TYPE_DIM + TRAJ_DIM + PAST_TYPE_DIM + SEC_DIM + 6 + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 160
 
 
 # ------------------------------------------------------------------ 局部乐段上下文
@@ -108,19 +105,14 @@ def sec_vec_at(x_all, t_all, i, q=0.02):
 
 
 # ------------------------------------------------------------------ 数据
-def rhythm_windows_v4(b, t):
-    """v4 轻量节奏提示: 往后 8 个音, 每音 5 维 (4 type one-hot + 拍距/4), 共 40 维; 另给当前音小节相位 2 维.
-    v3 的 16 音×8=128 维节奏大窗砍掉, 避免弱信号压过位置历史/乐段/type 连续性."""
-    b = np.asarray(b, float); t = np.asarray(t, int); n = len(b)
-    R = np.zeros((n, RHY_PER), np.float32); R[np.arange(n), t] = 1.0
-    if n > 1: R[1:, 4] = np.clip(np.diff(b), 0.0, 4.0) / 4.0
-    R[0, 4] = 1.0
-    W = np.zeros((n, RHY_N, RHY_PER), np.float32)
+def type_windows_v4(t):
+    """v4 未来 type 提示: 往后 8 个音, 每音 4 type one-hot, 共 32 维; 不喂拍距, 不喂小节相位."""
+    t = np.asarray(t, int); n = len(t)
+    R = np.zeros((n, 4), np.float32); R[np.arange(n), t] = 1.0
+    W = np.zeros((n, TYPE_N, 4), np.float32)
     for i in range(n):
-        e = min(n, i + RHY_N); W[i, :e - i] = R[i:e]
-    ph = 2.0 * np.pi * np.mod(b, 4.0) / 4.0
-    PH = np.stack([np.sin(ph), np.cos(ph)], 1).astype(np.float32)
-    return W.reshape(n, RHY_DIM).astype(np.float32), PH
+        e = min(n, i + TYPE_N); W[i, :e - i] = R[i:e]
+    return W.reshape(n, TYPE_DIM).astype(np.float32)
 
 
 def recent_traj_v4(x):
@@ -192,12 +184,12 @@ def _song_features_v3(c, mu, sd, use_sec=True):
 
 
 def _song_features_v4(c, mu, sd):
-    """v4 特征 (170 维): 节奏只留 8 音轻提示 + 相位; 重心给近 8 步走位/过去 8 音 type/乐段状态/history.
-    顺序: 节奏窗40 + 相位2 + 近8步dx8 + 过去8音type32 + 乐段sec24 + 曲风6 + 直方图32 + 同节奏先例8 + 上一条2 + 块进度16.
+    """v4 特征 (160 维): 未来只看 8 音 type, 不喂拍距/相位; 重心给近 8 步走位/过去 8 音 type/乐段状态/history.
+    顺序: 未来type32 + 近8步dx8 + 过去8音type32 + 乐段sec24 + 曲风6 + 直方图32 + 同节奏先例8 + 上一条2 + 块进度16.
     """
     x = np.asarray(c['x'], np.float64); b = np.asarray(c['b'], np.float64); t = np.asarray(c['t'], np.int64)
     n = len(x); L = ac.L; C = ac.C; NB = ac.NB; N_REF = ac.N_REF
-    RW, PH = rhythm_windows_v4(b, t)
+    TW = type_windows_v4(t)
     TR = recent_traj_v4(x)
     PT = past_types_v4(t)
     SEC = sec_features(x, b, t)
@@ -216,7 +208,7 @@ def _song_features_v4(c, mu, sd):
     px = np.zeros((n, 1), np.float32); px[1:, 0] = (x[:-1] / 8.0).astype(np.float32)
     pv = np.zeros((n, 1), np.float32); pv[1:, 0] = 1.0
     SO = np.eye(L, dtype=np.float32)[np.arange(n) % L]
-    feats = np.concatenate([RW, PH, TR, PT, SEC, Z, H, rx, rk, px, pv, SO], 1).astype(np.float32)
+    feats = np.concatenate([TW, TR, PT, SEC, Z, H, rx, rk, px, pv, SO], 1).astype(np.float32)
     assert feats.shape[1] == F_DIM, feats.shape
     return dict(feats=feats, y=_token_labels(x, b, t, refs))
 
@@ -483,7 +475,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
     if max_song: tr = sorted(tr, key=lambda s: len(s['y']))[:max_song]; va = sorted(va, key=lambda s: len(s['y']))[:2]
     print(f'设备: {DEV}; 训练曲 {len(tr)} (总音 {sum(len(s["y"]) for s in tr)}), 验证曲 {len(va)}; 特征 {fdim} 维 (feat_ver={feat_ver}); '
           f'type分头={"开" if type_aware else "关"}, 局部乐段上下文={"开" if use_sec else "关"}; '
-          + ('节奏=8音×5+相位2, 近8步走位+过去8音type; ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
+          + ('未来type=8音×4(不喂拍距/相位); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
           + f'重合罚 λ={pen_lambda} (同拍<{pen_sb}格, Hold±{pen_hold}格, Drag免罚); 位置重心罚 w={pos_w} (E[x] 对真 x 均方/64); '
           f'竖条罚 λ={col_lambda} (同列照抄上一列就罚, 真谱纵连也照罚); 块形罚 w={shape_w} (4音块相对走位); '
           f'边界罚 w={bnd_w} (安全线 ±{bnd:g} 格, 超出按超量平方+界外概率罚); 建特征 {time.time()-t0:.0f}s', flush=True)
@@ -604,7 +596,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
     feat_ver = int(getattr(model, 'feat_ver', FEAT_V3))
     refs = ac.rhythm_refs(b, t, N_REF)
     if feat_ver == FEAT_VER:
-        RH, PH = rhythm_windows_v4(b, t)
+        TW = type_windows_v4(t)
     else:
         RF = dc.rhythm_feats(b, t).astype(np.float32)
         RW = np.zeros((n, L, 8), np.float32)
@@ -629,7 +621,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
         px = out[i - 1] / 8.0 if i > 0 else 0.0
         pv = 1.0 if i > 0 else 0.0
         if feat_ver == FEAT_VER:
-            # 与 _song_features_v4 同顺序: 节奏窗40+相位2+近8步走位8+过去8音type32+乐段24+曲风6+直方图32+先例8+上一条2+块进度16
+            # 与 _song_features_v4 同顺序: 未来type32+近8步走位8+过去8音type32+乐段24+曲风6+直方图32+先例8+上一条2+块进度16
             TR = np.zeros(TRAJ_N, np.float32)
             m = min(TRAJ_N, i - 1)
             for jj in range(m):
@@ -639,7 +631,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
             m = min(PAST_N, i)
             for jj in range(m):
                 PT[PAST_N - m + jj, t[i - m + jj]] = 1.0
-            f = np.concatenate([RH[i], PH[i], TR, PT.ravel(), sec_vec_at(out, t, i), z, hist,
+            f = np.concatenate([TW[i], TR, PT.ravel(), sec_vec_at(out, t, i), z, hist,
                                 ref_x / 8.0, ref_ok.astype(np.float32), [px, pv], stepoh[ii]]).astype(np.float32)
         else:
             parts = [RW[i], z, hist, ref_x / 8.0, ref_ok.astype(np.float32), [px, pv], stepoh[ii]]
