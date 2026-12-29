@@ -6,8 +6,9 @@
   - 仍是同一个 176 词的位置写法 (token) 词表: 标签用 ar_core.encode_chunk 按 16 音一块编码 (与 v5 完全同口径);
   - 采样时的掩码/规则 (ctx/lag/ref 合法位, 边界 ±7.9, 同拍最小间距 sb_min, 校准表) 与 sample_chart_cal 一致。
 
-每个位置 i 的 v4 输入特征 (F_DIM=123, 另加 16 维“上一条 token 嵌入” + 32 维全曲 type 上下文; v3 旧权重仍按 feat_ver=3 兼容):
-  全曲type : 模型内双向 GRU 编码完整 type 骨架 (每个音都能看全曲前后 type) = 32
+每个位置 i 的 v4 输入特征 (F_DIM=125, 另加 16 维“上一条 token 嵌入” + 64 维全曲 type 上下文; v3 旧权重仍按 feat_ver=3 兼容):
+  全曲type : 模型内双向 Transformer 编码完整 type 骨架 (每个音看全曲前后 type) = 64
+  同拍关系: log1p(同拍总数-1), log1p(同拍内前面几个音), 不封顶            = 2
   连串长度: log1p(当前音起同 type 连续音数), 不封顶                        = 1
   近8步走位: 过去最多 8 步 dx/8 (不含当前待预测步, 从旧到新)           = 8
   过去8音  : type one-hot (从旧到新)                                    = 32
@@ -16,7 +17,7 @@
   refs     : 同节奏先例 4 条 位置/8 + 有效位                            = 8
   prev_x/8, prev_valid                                                   = 2
   step_in_chunk: (i % 16) one-hot                                        = 16
-→ 再拼接 16 维上一条 token 嵌入, 加当前 type 嵌入; Linear(171→d) → N 层因果 Transformer → 分 type 输出头 (176 词)
+→ 再拼接 16 维上一条 token 嵌入, 加当前 type 嵌入; Linear(205→d) → N 层因果 Transformer → 分 type 输出头 (176 词)
 v4 已不喂拍距、小节相位、固定 8 音未来窗和全曲真值曲风统计; 未来 type 由双向 type 编码器看全曲 (无定长截断),
 位置注意力仍严格因果, 只看已生成前文, 当前/未来位置绝不进输入.
 短歌演练样本 (`_build_short_pool`) 只从训练曲抽: 前后空 >=2 拍的孤立单音, 以及同拍 Tap+Drag 双音; 特征仍只用因果历史和给定 type,
@@ -24,8 +25,8 @@ v4 已不喂拍距、小节相位、固定 8 音未来窗和全曲真值曲风�
 
 用法:
   python3 scripts/ar_attn.py smoke                       # CPU 小尺寸冒烟 (训练 + 采样)
-  python3 scripts/ar_attn.py train --d 256 --heads 4 --layers 4 --dropout 0.2 --steps 30000 --out ar_attn_d256.pt
-  python3 scripts/ar_attn.py sample --ckpt models/ar_attn_d256.pt --song DerSchneid --out tmp/attn_ds.csv
+  python3 scripts/ar_attn.py train --steps 30000 --out models/ar_attn_v4.pt   # 默认 d384/6头/6层 + 双向 Transformer type 编码器
+  python3 scripts/ar_attn.py sample --ckpt models/ar_attn_v4.pt --song DerSchneid --out tmp/attn_ds.csv
 """
 import os, sys, time, math, argparse
 import numpy as np
@@ -46,15 +47,16 @@ SEC_DIM = 24                                                    # 局部乐段�
 FEAT_VER = 4                                                    # v4: 节奏只当小提示, 强化位置历史/type/连续走向
 FEAT_V3 = 3
 F_DIM_V3 = BASE_F_DIM + SEC_DIM                                 # 216 (v3 权重兼容)
-# v4 特征块 (2026-12-28): 未来只看 8 个音的 type one-hot, 不喂任何拍距/小节相位;
-# 省下来的容量给"近 8 步走位 8 维 + 过去 8 音 type 32 维", 重心挪到位置历史/乐段/type 连续性.
-TYPE_CTX_DIM = 32                                               # 全曲 type 双向 GRU: 16*2
+# v4 特征块: 不喂拍距/小节相位/全曲真值曲风; 完整 type 骨架交给模型内双向 Transformer,
+# 另配同拍关系 2 维 + 近 8 步走位 8 维 + 过去 8 音 type 32 维, 重心放在位置历史/乐段/type 连续性.
+TYPE_CTX_DIM = 64                                               # 全曲 type 编码器输出维度 (双向 Transformer / GRU)
+SAME_DIM = 2                                                    # 同拍关系: log1p(同拍总数-1), log1p(同拍内前面几个音)
 RUN_DIM = 1                                                     # log1p(当前音起同 type 连续音数), 不封顶
 TRAJ_N = 8                                                      # 最近 8 步相对走位 dx/8
 TRAJ_DIM = TRAJ_N                                               # 8
 PAST_N = 8                                                      # 过去 8 个音的 type one-hot
 PAST_TYPE_DIM = PAST_N * 4                                      # 32
-F_DIM = RUN_DIM + TRAJ_DIM + PAST_TYPE_DIM + SEC_DIM + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 123 (v4; 另由模型内 type 编码器加 32 维全曲 type 上下文)
+F_DIM = SAME_DIM + RUN_DIM + TRAJ_DIM + PAST_TYPE_DIM + SEC_DIM + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 125 (v4; 另由模型内 type 编码器加 TYPE_CTX_DIM 维全曲 type 上下文)
 
 
 # ------------------------------------------------------------------ 局部乐段上下文
@@ -108,6 +110,22 @@ def sec_vec_at(x_all, t_all, i, q=0.02):
 
 
 # ------------------------------------------------------------------ 数据
+def same_beat_v4(b, tick_tol=0.02):
+    """同拍关系 2 维: [log1p(同拍音总数-1), log1p(同拍中排在自己前面的音数)].
+    只用骨架拍点判断同时刻, 不喂拍距/相位; 区分同拍双押与先后两音 (不封顶)."""
+    b = np.asarray(b, float); n = len(b); S = np.zeros((n, SAME_DIM), np.float32)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and b[j] - b[i] <= tick_tol: j += 1
+        c = j - i
+        lc = math.log1p(c - 1)
+        for k in range(i, j):
+            S[k, 0] = lc; S[k, 1] = math.log1p(k - i)
+        i = j
+    return S
+
+
 def type_run_ahead_v4(t):
     """当前音起同 type 连续有多少个音 (含当前), 用 log1p 压缩但不封顶, 1 维.
     只看 type 骨架, 不碰拍距; 8 音窗外多长的连串都能看见总长度."""
@@ -189,13 +207,14 @@ def _song_features_v3(c, mu, sd, use_sec=True):
 
 
 def _song_features_v4(c, mu, sd):
-    """v4 特征 (123 维): 无固定未来窗, 不喂拍距/相位/全曲真值曲风统计; 全曲前后 type 由模型内双向 GRU 编码 (32维).
+    """v4 特征 (125 维): 无固定未来窗, 不喂拍距/相位/全曲真值曲风统计; 全曲前后 type 由模型内双向 Transformer 编码 (64维).
     重心给近 8 步走位/过去 8 音 type/乐段状态/history.
-    顺序: 连串1 + 近8步dx8 + 过去8音type32 + 乐段sec24 + 直方图32 + 同节奏先例8 + 上一条2 + 块进度16.
+    顺序: 同拍关系2 + 连串1 + 近8步dx8 + 过去8音type32 + 乐段sec24 + 直方图32 + 同节奏先例8 + 上一条2 + 块进度16.
     mu/sd 仅为兼容旧调用保留; v4 不再使用任何全曲 x 摘要 (避免训练偷看答案, 也让采样与训练同分布).
     """
     x = np.asarray(c['x'], np.float64); b = np.asarray(c['b'], np.float64); t = np.asarray(c['t'], np.int64)
     n = len(x); L = ac.L; C = ac.C; NB = ac.NB; N_REF = ac.N_REF
+    SB = same_beat_v4(b)
     RA = type_run_ahead_v4(t)
     TR = recent_traj_v4(x)
     PT = past_types_v4(t)
@@ -213,7 +232,7 @@ def _song_features_v4(c, mu, sd):
     px = np.zeros((n, 1), np.float32); px[1:, 0] = (x[:-1] / 8.0).astype(np.float32)
     pv = np.zeros((n, 1), np.float32); pv[1:, 0] = 1.0
     SO = np.eye(L, dtype=np.float32)[np.arange(n) % L]
-    feats = np.concatenate([RA, TR, PT, SEC, H, rx, rk, px, pv, SO], 1).astype(np.float32)
+    feats = np.concatenate([SB, RA, TR, PT, SEC, H, rx, rk, px, pv, SO], 1).astype(np.float32)
     assert feats.shape[1] == F_DIM, feats.shape
     return dict(feats=feats, y=_token_labels(x, b, t, refs))
 
@@ -254,7 +273,8 @@ class Block(nn.Module):
 
 class TypeBiEncoder(nn.Module):
     """只吃 type 骨架的双向 GRU: 每个位置看全曲前后 type, 不看任何位置 x. 无定长窗口截断."""
-    def __init__(self, out_dim=TYPE_CTX_DIM, emb_dim=16, hidden=16):
+    def __init__(self, out_dim=TYPE_CTX_DIM, emb_dim=16, hidden=None):
+        if hidden is None: hidden = out_dim // 2
         super().__init__()
         assert out_dim == 2 * hidden, (out_dim, hidden)
         self.emb = nn.Embedding(4, emb_dim)
@@ -277,7 +297,7 @@ class TypeBiEncoder(nn.Module):
 
 class TypeTransformerEncoder(nn.Module):
     """只吃 type 骨架的双向 Transformer: 每个位置直接看全曲前后 type, 不看任何位置 x. 无定长窗口截断."""
-    def __init__(self, out_dim=TYPE_CTX_DIM, emb_dim=16, d_model=32, heads=4, layers=2, ff=64, dropout=0.1, max_len=8192):
+    def __init__(self, out_dim=TYPE_CTX_DIM, emb_dim=32, d_model=64, heads=4, layers=4, ff=256, dropout=0.1, max_len=8192):
         super().__init__()
         assert out_dim == d_model, (out_dim, d_model)
         self.emb = nn.Embedding(4, emb_dim)
@@ -305,18 +325,18 @@ class TypeTransformerEncoder(nn.Module):
 
 
 class AttnChartModel(nn.Module):
-    def __init__(self, feat_dim=F_DIM, d=256, heads=4, layers=4, dropout=0.2, max_len=8192, type_aware=True, feat_ver=FEAT_VER, type_enc='transformer'):
+    def __init__(self, feat_dim=F_DIM, d=384, heads=6, layers=6, dropout=0.2, max_len=8192, type_aware=True, feat_ver=FEAT_VER, type_enc='transformer', type_ctx_dim=None):
         super().__init__()
         self.feat_dim = feat_dim; self.d = d; self.heads = heads; self.layers = layers; self.dropout = dropout
         self.feat_ver = int(feat_ver)
         self.type_aware = bool(type_aware)
         self.type_enc_kind = str(type_enc)
         assert self.type_enc_kind in ('transformer', 'gru'), self.type_enc_kind
-        self.type_ctx_dim = TYPE_CTX_DIM if self.feat_ver == FEAT_VER else 0
+        self.type_ctx_dim = (TYPE_CTX_DIM if type_ctx_dim is None else int(type_ctx_dim)) if self.feat_ver == FEAT_VER else 0
         self.tok = nn.Embedding(V, EMB)
         if self.type_ctx_dim > 0:
-            self.type_enc = (TypeTransformerEncoder(TYPE_CTX_DIM, max_len=max_len) if self.type_enc_kind == 'transformer'
-                             else TypeBiEncoder(TYPE_CTX_DIM))
+            self.type_enc = (TypeTransformerEncoder(self.type_ctx_dim, max_len=max_len) if self.type_enc_kind == 'transformer'
+                             else TypeBiEncoder(self.type_ctx_dim))
         else:
             self.type_enc = None
         self.inp = nn.Linear(feat_dim + EMB + self.type_ctx_dim, d)
@@ -389,6 +409,7 @@ def save_attn(path, model, ema, step, val, mu, sd, style_table=None):
                     feat_ver=int(getattr(model, 'feat_ver', FEAT_V3)), step=step, val=val,
                     type_aware=bool(getattr(model, 'type_aware', False)),
                     type_enc=str(getattr(model, 'type_enc_kind', 'gru')),
+                    type_ctx_dim=int(getattr(model, 'type_ctx_dim', 0)),
                     use_sec=bool(model.feat_dim == F_DIM_V3),
                     mu=np.asarray(mu), sd=np.asarray(sd),
                     style_table=style_table if style_table is not None else []), path)
@@ -399,7 +420,7 @@ def load_attn(path, dev=None):
     feat_ver = int(ck.get('feat_ver', FEAT_V3))
     m = AttnChartModel(ck['feat_dim'], ck['d'], ck['heads'], ck['layers'], ck.get('dropout', 0.0), max_len=8192,
                        type_aware=ck.get('type_aware', False), feat_ver=feat_ver,
-                       type_enc=ck.get('type_enc', 'gru'))
+                       type_enc=ck.get('type_enc', 'gru'), type_ctx_dim=ck.get('type_ctx_dim', 32))
     m.load_state_dict(ck['ema'] if 'ema' in ck else ck['state']); m.eval(); m.to(dev or DEV); return m, ck
 
 
@@ -561,11 +582,11 @@ def _build_short_pool(charts, mu, sd, feat_ver=FEAT_VER, pen_lambda=5.0, pen_sb=
     return pool, dict(single=sc, pair=npair)
 
 
-def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=256, heads=4, layers=4,
+def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=384, heads=6, layers=6,
                seed=0, out=None, eval_every=500, log_every=25, threads=2, max_song=None, save_last=True, resume=None, grad_ckpt=False, mirror=False,
                pen_lambda=5.0, pen_sb=3.0, pen_hold=1.5, pen_tick=0.02, pos_w=1.0, col_lambda=5.0,
                type_aware=True, use_sec=True, shape_w=0.5, bnd_w=2.0, bnd=6.5, pen_warmup=0, feat_ver=FEAT_VER,
-               short_w=0.05, short_B=8, type_enc='transformer'):
+               short_w=0.1, short_B=32, type_enc='transformer'):
     torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
     out = out or os.path.join(dc.W, 'models', 'ar_attn.pt')
     z = np.load(os.path.join(dc.W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
@@ -604,7 +625,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
     if max_song: tr = sorted(tr, key=lambda s: len(s['y']))[:max_song]; va = sorted(va, key=lambda s: len(s['y']))[:2]
     print(f'设备: {DEV}; 训练曲 {len(tr)} (总音 {sum(len(s["y"]) for s in tr)}), 验证曲 {len(va)}; 特征 {fdim} 维 (feat_ver={feat_ver}); '
           f'type分头={"开" if type_aware else "关"}, 局部乐段上下文={"开" if use_sec else "关"}; '
-          + (f'全曲type={"双向Transformer" if type_enc == "transformer" else "双向GRU"}(32维)+同type连串长度(不封顶, 无固定窗口, 不看拍距/相位/全曲真值曲风); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
+          + (f'全曲type={"双向Transformer" if type_enc == "transformer" else "双向GRU"}({TYPE_CTX_DIM}维)+同拍关系(2维, 不封顶)+同type连串长度(不封顶, 无固定窗口, 不看拍距/相位/全曲真值曲风); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
           + f'短歌演练: 孤立单音{[int(v) for v in short_cnt["single"]]} (Tap/Drag/Hold/Flick) + 同拍Tap+Drag双音{short_cnt["pair"]} 条, short_w={short_w}, short_B={short_B}; '
           + f'重合罚 λ={pen_lambda} (同拍<{pen_sb}格, Hold±{pen_hold}格, Drag免罚); 位置重心罚 w={pos_w} (E[x] 对真 x 均方/64); '
           f'竖条罚 λ={col_lambda} (同列照抄上一列就罚, 真谱纵连也照罚); 块形罚 w={shape_w} (4音块相对走位); '
@@ -736,6 +757,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
     refs = ac.rhythm_refs(b, t, N_REF)
     type_ctx_all = None
     if feat_ver == FEAT_VER:
+        SB = same_beat_v4(b)
         RA = type_run_ahead_v4(t)
         with torch.no_grad():
             nt_all = torch.tensor(t, dtype=torch.long, device=DEV)[None]
@@ -764,7 +786,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
         px = out[i - 1] / 8.0 if i > 0 else 0.0
         pv = 1.0 if i > 0 else 0.0
         if feat_ver == FEAT_VER:
-            # 与 _song_features_v4 同顺序 (123): 连串1+近8步走位8+过去8音type32+乐段24+直方图32+先例8+上一条2+块进度16; 全曲 type 由模型内双向编码器另给 32
+            # 与 _song_features_v4 同顺序 (125): 同拍关系2+连串1+近8步走位8+过去8音type32+乐段24+直方图32+先例8+上一条2+块进度16; 全曲 type 由模型内双向编码器另给
             TR = np.zeros(TRAJ_N, np.float32)
             m = min(TRAJ_N, i - 1)
             for jj in range(m):
@@ -774,7 +796,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
             m = min(PAST_N, i)
             for jj in range(m):
                 PT[PAST_N - m + jj, t[i - m + jj]] = 1.0
-            f = np.concatenate([RA[i], TR, PT.ravel(), sec_vec_at(out, t, i), hist,
+            f = np.concatenate([SB[i], RA[i], TR, PT.ravel(), sec_vec_at(out, t, i), hist,
                                 ref_x / 8.0, ref_ok.astype(np.float32), [px, pv], stepoh[ii]]).astype(np.float32)
         else:
             parts = [RW[i], z, hist, ref_x / 8.0, ref_ok.astype(np.float32), [px, pv], stepoh[ii]]
@@ -899,7 +921,7 @@ if __name__ == '__main__':
     s2.add_argument('--steps', type=int, default=30000); s2.add_argument('--batch', type=int, default=2)
     s2.add_argument('--lr', type=float, default=1e-3); s2.add_argument('--lr_min', type=float, default=1e-4)
     s2.add_argument('--wd', type=float, default=1e-2); s2.add_argument('--dropout', type=float, default=0.2)
-    s2.add_argument('--d', type=int, default=256); s2.add_argument('--heads', type=int, default=4); s2.add_argument('--layers', type=int, default=4)
+    s2.add_argument('--d', type=int, default=384); s2.add_argument('--heads', type=int, default=6); s2.add_argument('--layers', type=int, default=6)
     s2.add_argument('--seed', type=int, default=0); s2.add_argument('--out', default=os.path.join(dc.W, 'models', 'ar_attn.pt'))
     s2.add_argument('--eval_every', type=int, default=500); s2.add_argument('--log_every', type=int, default=25)
     s2.add_argument('--threads', type=int, default=2); s2.add_argument('--resume', default=None); s2.add_argument('--grad_ckpt', action='store_true'); s2.add_argument('--mirror', action='store_true')
@@ -908,7 +930,7 @@ if __name__ == '__main__':
     s2.add_argument('--pos_w', type=float, default=1.0); s2.add_argument('--col_lambda', type=float, default=5.0)
     s2.add_argument('--shape_w', type=float, default=0.5); s2.add_argument('--pen_warmup', type=int, default=0)
     s2.add_argument('--bnd_w', type=float, default=2.0); s2.add_argument('--bnd', type=float, default=6.5)
-    s2.add_argument('--short_w', type=float, default=0.05); s2.add_argument('--short_B', type=int, default=8)
+    s2.add_argument('--short_w', type=float, default=0.1); s2.add_argument('--short_B', type=int, default=32)
     s2.add_argument('--feat_ver', type=int, default=FEAT_VER)
     s2.add_argument('--type_enc', choices=['transformer', 'gru'], default='transformer')
     s2.add_argument('--no_type_aware', action='store_false', dest='type_aware', default=True)
