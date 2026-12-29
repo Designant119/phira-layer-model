@@ -25,7 +25,7 @@ v4 已不喂拍距、小节相位、固定 8 音未来窗和全曲真值曲风�
 
 用法:
   python3 scripts/ar_attn.py smoke                       # CPU 小尺寸冒烟 (训练 + 采样)
-  python3 scripts/ar_attn.py train --steps 30000 --out models/ar_attn_v4.pt   # 默认 d384/6头/6层 + 双向 Transformer type 编码器
+  python3 scripts/ar_attn.py train --steps 30000 --out models/ar_attn_v4.pt   # 默认 d256/4头/4层 + 64维双向 Transformer type 编码器 (按数据量配容量)
   python3 scripts/ar_attn.py sample --ckpt models/ar_attn_v4.pt --song DerSchneid --out tmp/attn_ds.csv
 """
 import os, sys, time, math, argparse
@@ -325,7 +325,7 @@ class TypeTransformerEncoder(nn.Module):
 
 
 class AttnChartModel(nn.Module):
-    def __init__(self, feat_dim=F_DIM, d=384, heads=6, layers=6, dropout=0.2, max_len=8192, type_aware=True, feat_ver=FEAT_VER, type_enc='transformer', type_ctx_dim=None):
+    def __init__(self, feat_dim=F_DIM, d=256, heads=4, layers=4, dropout=0.2, max_len=8192, type_aware=True, feat_ver=FEAT_VER, type_enc='transformer', type_ctx_dim=None):
         super().__init__()
         self.feat_dim = feat_dim; self.d = d; self.heads = heads; self.layers = layers; self.dropout = dropout
         self.feat_ver = int(feat_ver)
@@ -582,7 +582,7 @@ def _build_short_pool(charts, mu, sd, feat_ver=FEAT_VER, pen_lambda=5.0, pen_sb=
     return pool, dict(single=sc, pair=npair)
 
 
-def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=384, heads=6, layers=6,
+def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=256, heads=4, layers=4,
                seed=0, out=None, eval_every=500, log_every=25, threads=2, max_song=None, save_last=True, resume=None, grad_ckpt=False, mirror=False,
                pen_lambda=5.0, pen_sb=3.0, pen_hold=1.5, pen_tick=0.02, pos_w=1.0, col_lambda=5.0,
                type_aware=True, use_sec=True, shape_w=0.5, bnd_w=2.0, bnd=6.5, pen_warmup=0, feat_ver=FEAT_VER,
@@ -921,7 +921,7 @@ if __name__ == '__main__':
     s2.add_argument('--steps', type=int, default=30000); s2.add_argument('--batch', type=int, default=2)
     s2.add_argument('--lr', type=float, default=1e-3); s2.add_argument('--lr_min', type=float, default=1e-4)
     s2.add_argument('--wd', type=float, default=1e-2); s2.add_argument('--dropout', type=float, default=0.2)
-    s2.add_argument('--d', type=int, default=384); s2.add_argument('--heads', type=int, default=6); s2.add_argument('--layers', type=int, default=6)
+    s2.add_argument('--d', type=int, default=256); s2.add_argument('--heads', type=int, default=4); s2.add_argument('--layers', type=int, default=4)
     s2.add_argument('--seed', type=int, default=0); s2.add_argument('--out', default=os.path.join(dc.W, 'models', 'ar_attn.pt'))
     s2.add_argument('--eval_every', type=int, default=500); s2.add_argument('--log_every', type=int, default=25)
     s2.add_argument('--threads', type=int, default=2); s2.add_argument('--resume', default=None); s2.add_argument('--grad_ckpt', action='store_true'); s2.add_argument('--mirror', action='store_true')
