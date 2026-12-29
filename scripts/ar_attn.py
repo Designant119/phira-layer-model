@@ -297,8 +297,9 @@ class TypeBiEncoder(nn.Module):
 
 class TypeTransformerEncoder(nn.Module):
     """只吃 type 骨架的双向 Transformer: 每个位置直接看全曲前后 type, 不看任何位置 x. 无定长窗口截断."""
-    def __init__(self, out_dim=TYPE_CTX_DIM, emb_dim=32, d_model=64, heads=4, layers=4, ff=256, dropout=0.1, max_len=8192):
+    def __init__(self, out_dim=TYPE_CTX_DIM, emb_dim=32, d_model=None, heads=4, layers=4, ff=256, dropout=0.1, max_len=8192):
         super().__init__()
+        if d_model is None: d_model = out_dim
         assert out_dim == d_model, (out_dim, d_model)
         self.emb = nn.Embedding(4, emb_dim)
         self.proj = nn.Linear(emb_dim, d_model)
@@ -590,6 +591,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
     torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
     out = out or os.path.join(dc.W, 'models', 'ar_attn.pt')
     z = np.load(os.path.join(dc.W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
+    ztab = z['style_table'].tolist() if 'style_table' in z.files else None
     charts = dc.load_charts(os.path.join(dc.W, 'step3_notes_dedup.csv'))
     for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
     trc, va, te = ac.split3([c['file'] for c in charts])
@@ -721,10 +723,10 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
             ev = _eval_attn(ema, va)
             print(f'  >> step {step} 验证 (EMA): CE {ev["ce"]:.3f} top1 {ev["top1"]:.3f}', flush=True)
             if ev['ce'] < best[0]:
-                best = (ev['ce'], step); save_attn(out, model, ema, step, ev, mu, sd)
+                best = (ev['ce'], step); save_attn(out, model, ema, step, ev, mu, sd, style_table=ztab)
                 print(f'     saved {out} (best CE {best[0]:.3f})', flush=True)
     if save_last:
-        save_attn(out + '.last.pt', model, ema, steps, ev, mu, sd)
+        save_attn(out + '.last.pt', model, ema, steps, ev, mu, sd, style_table=ztab)
     print(f'最佳验证 CE {best[0]:.3f} @ {best[1]} → {out}; 用时 {time.time()-t0:.0f}s', flush=True)
     return out
 
@@ -824,8 +826,8 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
         refpos = np.concatenate([ref_x[j] + (np.arange(ac.N_OFF) - 8) * ac.NEW_W for j in range(N_REF)])
         relpos = (out[i - 1] if i > 0 else 0.0) + np.array([ac.rel_decode(k) for k in range(ac.N_REL)]) * ac.NEW_W
         xt = np.concatenate([ctx_x, lag_pos, refpos, relpos, ac.new_x(np.arange(ac.N_NEW))])
+        p[np.abs(xt) > 7.9] = 0.0
         if i >= 1 or ctx_ok[-1]:
-            p[np.abs(xt) > 7.9] = 0.0
             if calib is not None:
                 prev = out[i - 1] if i >= 1 else ctx_x[-1]
                 p = p * calib.mult(ls.index(), bk, acc.DRAG1 if (i >= 1 and t[i] == 1 and t[i - 1] == 1) else acc.DRAG0, acc.bin_of(np.abs(xt - prev)))
@@ -840,8 +842,11 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
                     q = p.copy(); q[np.abs(xt[:, None] - hx[None, :]).min(1) < hold_clear] = 0.0
                     if q.sum() > 0: p = q      # 全被挡光就退回(理论上碰不到)
         ps = p.sum()
-        if ps <= 0: p = np.full(V, 1.0 / V)
-        else: p = p / ps
+        if ps <= 0:
+            # 保底只在界内合法 token 里均匀抽, 不把越界/被掩码的 token 放回来
+            p = (np.abs(xt) <= 7.9).astype(float)
+            ps = p.sum()
+        p = p / ps
         # 按解析出的 x 合并概率再抽样: 同一个 x 常被 LAG1/CTX/REF偏移0/NEW格/REL 多个 token 同时指到,
         # 直接按 token 抽会把同列重复计数 (96% 的步至少两个 token 指向 x[i-1]) → 竖条
         live = p > 1e-12
