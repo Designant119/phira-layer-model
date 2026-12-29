@@ -20,6 +20,8 @@
   * 同一张谱里 time/positionX/type/holdTime 完全相同的重复事件只保留一份
     （官方 RPE 常见 notesAbove 与 notesBelow 或重叠判定线重复同一事件；
      不按投影后的 x 去重，避免把旋转 90° 判定线上同拍同屏横坐标的不同音符吞掉）
+  * 判定线旋转角超过 30° 的音符整条去掉（角度先归一到 [-180,180) 再取绝对值；
+    Hold 头、尾两个时刻都检查，任意一端超 30° 就整条去掉）
   * 投影后只保留 |x| <= 7.9 的音符，和训练/采样安全边界一致
   * 曲级 file 名优先映射回旧 step3 文件名，保持 split_frozen 的冻结测试/验证不泄漏；
     新官谱曲（旧切分表里没有）用独立 file 名归入训练
@@ -46,6 +48,7 @@ RPE_TYPE = {1: 'Tap', 2: 'Drag', 3: 'Hold', 4: 'Flick'}
 WIDTH_CELLS = 16.0             # 横向 16 格，中线 0，边界 ±8
 NOTE_X_CELLS = 0.9             # 1X=0.05625W；1 格=W/16 → 0.05625*16=0.9 格
 X_LIMIT = 7.9                  # 训练/采样安全边界
+MAX_ROT_DEG = 30.0             # 判定线旋转角超过 30° 的音符整条剔除
 V1_X_DENOM = 880.0             # formatVersion=1 的 x 像素范围 0..880
 
 
@@ -147,6 +150,11 @@ def _curve_val(curve, tick, default):
     return va[i] + (vb[i] - va[i]) * u
 
 
+def _norm_deg(a):
+    """把角度归一到 [-180, 180)，避免 450° 这种累计角被误当成大角度。"""
+    return ((float(a) + 180.0) % 360.0) - 180.0
+
+
 def _screen_x_cells(line_x_norm, theta_deg, position_x):
     """判定时刻的屏幕横向格位：线中心 + 旋转后的 positionX 横向投影。"""
     return (WIDTH_CELLS * (line_x_norm - 0.5)
@@ -180,8 +188,14 @@ def parse_rpe(d):
                     continue
                 if not (math.isfinite(tick) and math.isfinite(pos) and math.isfinite(hold)):
                     continue
+                theta = _norm_deg(_curve_val(rt, tick, 0.0))
+                if abs(theta) > MAX_ROT_DEG:
+                    continue
+                if typ == 'Hold' and hold > 0:
+                    theta_end = _norm_deg(_curve_val(rt, tick + hold, 0.0))
+                    if abs(theta_end) > MAX_ROT_DEG:
+                        continue
                 line_x = _curve_val(mv, tick, 0.5)
-                theta = _curve_val(rt, tick, 0.0)
                 x = _screen_x_cells(line_x, theta, pos)
                 if not math.isfinite(x) or abs(x) > X_LIMIT:
                     continue
@@ -273,8 +287,9 @@ def main():
             'formula': 'x = 16*(line_x_norm - 0.5) + positionX * 0.9 * cos(theta)',
             'note_x_cells_per_X': NOTE_X_CELLS,
             'line_x': 'judgeLineMoveEvents linear interp of start/end (v3 normalized 0..1; v1 1000*x+y decoded x/880; other center-origin 0.1H)',
-            'theta': 'judgeLineRotateEvents linear interp of start/end, degrees counterclockwise',
-            'filter': '|projected screen x| <= 7.9',
+            'theta': 'judgeLineRotateEvents linear interp of start/end, degrees counterclockwise; normalized to [-180,180)',
+            'filter': '|projected screen x| <= 7.9; |normalized theta| <= 30 (Hold head and tail both checked)',
+            'max_rot_deg': MAX_ROT_DEG,
         },
         'charts': info,
     }
