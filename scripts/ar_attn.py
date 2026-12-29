@@ -38,6 +38,7 @@ import ar_core as ac, ar_core_cal as acc, diff_core as dc
 from feel_metrics import song_traits
 
 DEV = ac.DEV
+DATA_CSV = os.environ.get('AR_CHART_CSV', 'official_notes.csv')
 V = ac.V
 EMB = ac.EMB
 BASE_F_DIM = ac.L * 8 + 6 + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 192 (旧模型)
@@ -564,7 +565,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
     out = out or os.path.join(dc.W, 'models', 'ar_attn.pt')
     z = np.load(os.path.join(dc.W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
     ztab = z['style_table'].tolist() if 'style_table' in z.files else None
-    charts = dc.load_charts(os.path.join(dc.W, 'step3_notes_dedup.csv'))
+    charts = dc.load_charts(os.path.join(dc.W, DATA_CSV))
     for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
     trc, va, te = ac.split3([c['file'] for c in charts])
     t0 = time.time()
@@ -837,7 +838,7 @@ def _cmd_smoke(args):
     out = os.path.join(dc.W, 'tmp', 'attn_smoke.pt')
     train_attn(steps=5, B=2, d=64, heads=2, layers=1, dropout=0.1, eval_every=5, log_every=1, max_song=6, out=out, threads=2)
     m, ck = load_attn(out)
-    charts = dc.load_charts(os.path.join(dc.W, 'step3_notes_dedup.csv'))
+    charts = dc.load_charts(os.path.join(dc.W, DATA_CSV))
     c = [c for c in charts if c['file'].startswith('DerSchneid') and c['diff'] == 'IN'][0]
     st = ck['style_table'][0][2] if len(ck.get('style_table', [])) else np.zeros(6)
     x = sample_chart_attn(m, ck, c['b'], c['t'], st, 1, calib=None)
@@ -861,7 +862,7 @@ def _cmd_train(args):
 
 def _cmd_sample(args):
     m, ck = load_attn(args.ckpt)
-    charts = dc.load_charts(os.path.join(dc.W, 'step3_notes_dedup.csv'))
+    charts = dc.load_charts(os.path.join(dc.W, DATA_CSV))
     c = [c for c in charts if c['file'].startswith(args.song) and c['diff'] == (args.diff or 'IN')][0]
     charts_all = charts
     st = ck['style_table'][0][2] if len(ck.get('style_table', [])) else np.zeros(6)
