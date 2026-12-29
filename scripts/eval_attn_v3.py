@@ -43,7 +43,7 @@ def evaluate(ckpt, batch=2, limit=None):
             if 'P' in ss[0]: xg, Pp = ob[j], ob[j + 1]
             else: xg = Pp = None
             f = torch.from_numpy(f).to(A.DEV); pt = torch.from_numpy(pt).to(A.DEV); y = torch.from_numpy(y).to(A.DEV); msk = torch.from_numpy(msk).to(A.DEV); ts = torch.from_numpy(ts).to(A.DEV)
-            lg = m(f, pt, ts)
+            lg = m(f, pt, ts, msk)
             ce_each = F.cross_entropy(lg.reshape(-1, A.V), y.clamp(min=0).reshape(-1), reduction='none').reshape_as(y)
             ce_sum += float((ce_each * msk).sum().cpu()); top1 += float(((lg.argmax(-1) == y) & msk).sum().cpu()); tot_n += int(msk.sum().cpu())
             for k in range(4):

@@ -6,8 +6,8 @@
   - 仍是同一个 176 词的位置写法 (token) 词表: 标签用 ar_core.encode_chunk 按 16 音一块编码 (与 v5 完全同口径);
   - 采样时的掩码/规则 (ctx/lag/ref 合法位, 边界 ±7.9, 同拍最小间距 sb_min, 校准表) 与 sample_chart_cal 一致。
 
-每个位置 i 的 v4 输入特征 (F_DIM=155, 另加 16 维“上一条 token 嵌入”; v3 旧权重仍按 feat_ver=3 兼容):
-  未来type: 往后看 TYPE_N=8 个音 × 4 type one-hot                        = 32
+每个位置 i 的 v4 输入特征 (F_DIM=123, 另加 16 维“上一条 token 嵌入” + 32 维全曲 type 上下文; v3 旧权重仍按 feat_ver=3 兼容):
+  全曲type : 模型内双向 GRU 编码完整 type 骨架 (每个音都能看全曲前后 type) = 32
   连串长度: log1p(当前音起同 type 连续音数), 不封顶                        = 1
   近8步走位: 过去最多 8 步 dx/8 (不含当前待预测步, 从旧到新)           = 8
   过去8音  : type one-hot (从旧到新)                                    = 32
@@ -17,7 +17,8 @@
   prev_x/8, prev_valid                                                   = 2
   step_in_chunk: (i % 16) one-hot                                        = 16
 → 再拼接 16 维上一条 token 嵌入, 加当前 type 嵌入; Linear(171→d) → N 层因果 Transformer → 分 type 输出头 (176 词)
-v4 已不喂拍距、小节相位和全曲真值曲风统计, 未来只看 type 和同 type 连串长度; 容量全部给位置历史/type 连续性/乐段状态.
+v4 已不喂拍距、小节相位、固定 8 音未来窗和全曲真值曲风统计; 未来 type 由双向 type 编码器看全曲 (无定长截断),
+位置注意力仍严格因果, 只看已生成前文, 当前/未来位置绝不进输入.
 短歌演练样本 (`_build_short_pool`) 只从训练曲抽: 前后空 >=2 拍的孤立单音, 以及同拍 Tap+Drag 双音; 特征仍只用因果历史和给定 type,
 目标 x 只作标签, 不参与输入统计.
 
@@ -47,14 +48,13 @@ FEAT_V3 = 3
 F_DIM_V3 = BASE_F_DIM + SEC_DIM                                 # 216 (v3 权重兼容)
 # v4 特征块 (2026-12-28): 未来只看 8 个音的 type one-hot, 不喂任何拍距/小节相位;
 # 省下来的容量给"近 8 步走位 8 维 + 过去 8 音 type 32 维", 重心挪到位置历史/乐段/type 连续性.
-TYPE_N = 8                                                      # 往后看 8 个音的 type
-TYPE_DIM = TYPE_N * 4                                           # 32
+TYPE_CTX_DIM = 32                                               # 全曲 type 双向 GRU: 16*2
 RUN_DIM = 1                                                     # log1p(当前音起同 type 连续音数), 不封顶
 TRAJ_N = 8                                                      # 最近 8 步相对走位 dx/8
 TRAJ_DIM = TRAJ_N                                               # 8
 PAST_N = 8                                                      # 过去 8 个音的 type one-hot
 PAST_TYPE_DIM = PAST_N * 4                                      # 32
-F_DIM = TYPE_DIM + RUN_DIM + TRAJ_DIM + PAST_TYPE_DIM + SEC_DIM + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 155 (v4 去掉全曲曲风泄漏 6 维)
+F_DIM = RUN_DIM + TRAJ_DIM + PAST_TYPE_DIM + SEC_DIM + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 123 (v4; 另由模型内 type 编码器加 32 维全曲 type 上下文)
 
 
 # ------------------------------------------------------------------ 局部乐段上下文
@@ -108,16 +108,6 @@ def sec_vec_at(x_all, t_all, i, q=0.02):
 
 
 # ------------------------------------------------------------------ 数据
-def type_windows_v4(t):
-    """v4 未来 type 提示: 往后 8 个音, 每音 4 type one-hot, 共 32 维; 不喂拍距, 不喂小节相位."""
-    t = np.asarray(t, int); n = len(t)
-    R = np.zeros((n, 4), np.float32); R[np.arange(n), t] = 1.0
-    W = np.zeros((n, TYPE_N, 4), np.float32)
-    for i in range(n):
-        e = min(n, i + TYPE_N); W[i, :e - i] = R[i:e]
-    return W.reshape(n, TYPE_DIM).astype(np.float32)
-
-
 def type_run_ahead_v4(t):
     """当前音起同 type 连续有多少个音 (含当前), 用 log1p 压缩但不封顶, 1 维.
     只看 type 骨架, 不碰拍距; 8 音窗外多长的连串都能看见总长度."""
@@ -199,14 +189,14 @@ def _song_features_v3(c, mu, sd, use_sec=True):
 
 
 def _song_features_v4(c, mu, sd):
-    """v4 特征 (155 维): 未来只看 type 窗 + 同 type 连串长度, 不喂拍距/相位/全曲真值曲风统计;
+    """v4 特征 (123 维): 无固定未来窗, 不喂拍距/相位/全曲真值曲风统计; 全曲前后 type 由模型内双向 GRU 编码 (32维).
     重心给近 8 步走位/过去 8 音 type/乐段状态/history.
-    顺序: 未来type32 + 连串1 + 近8步dx8 + 过去8音type32 + 乐段sec24 + 直方图32 + 同节奏先例8 + 上一条2 + 块进度16.
+    顺序: 连串1 + 近8步dx8 + 过去8音type32 + 乐段sec24 + 直方图32 + 同节奏先例8 + 上一条2 + 块进度16.
     mu/sd 仅为兼容旧调用保留; v4 不再使用任何全曲 x 摘要 (避免训练偷看答案, 也让采样与训练同分布).
     """
     x = np.asarray(c['x'], np.float64); b = np.asarray(c['b'], np.float64); t = np.asarray(c['t'], np.int64)
     n = len(x); L = ac.L; C = ac.C; NB = ac.NB; N_REF = ac.N_REF
-    TW = type_windows_v4(t); RA = type_run_ahead_v4(t)
+    RA = type_run_ahead_v4(t)
     TR = recent_traj_v4(x)
     PT = past_types_v4(t)
     SEC = sec_features(x, b, t)
@@ -223,7 +213,7 @@ def _song_features_v4(c, mu, sd):
     px = np.zeros((n, 1), np.float32); px[1:, 0] = (x[:-1] / 8.0).astype(np.float32)
     pv = np.zeros((n, 1), np.float32); pv[1:, 0] = 1.0
     SO = np.eye(L, dtype=np.float32)[np.arange(n) % L]
-    feats = np.concatenate([TW, RA, TR, PT, SEC, H, rx, rk, px, pv, SO], 1).astype(np.float32)
+    feats = np.concatenate([RA, TR, PT, SEC, H, rx, rk, px, pv, SO], 1).astype(np.float32)
     assert feats.shape[1] == F_DIM, feats.shape
     return dict(feats=feats, y=_token_labels(x, b, t, refs))
 
@@ -262,14 +252,39 @@ class Block(nn.Module):
         return x, npair
 
 
+class TypeBiEncoder(nn.Module):
+    """只吃 type 骨架的双向 GRU: 每个位置看全曲前后 type, 不看任何位置 x. 无定长窗口截断."""
+    def __init__(self, out_dim=TYPE_CTX_DIM, emb_dim=16, hidden=16):
+        super().__init__()
+        assert out_dim == 2 * hidden, (out_dim, hidden)
+        self.emb = nn.Embedding(4, emb_dim)
+        self.gru = nn.GRU(emb_dim, hidden, batch_first=True, bidirectional=True)
+        self.out_dim = out_dim
+
+    def forward(self, ntype, mask=None):
+        B, T = ntype.shape
+        x = self.emb(ntype.clamp(0, 3).long())
+        if mask is None:
+            mask = torch.ones((B, T), dtype=torch.bool, device=ntype.device)
+        else:
+            mask = mask.bool()
+        lengths = mask.sum(1).clamp(min=1).cpu()
+        packed = nn.utils.rnn.pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
+        out, _ = self.gru(packed)
+        out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True, total_length=T)
+        return out * mask[..., None].float()
+
+
 class AttnChartModel(nn.Module):
     def __init__(self, feat_dim=F_DIM, d=256, heads=4, layers=4, dropout=0.2, max_len=8192, type_aware=True, feat_ver=FEAT_VER):
         super().__init__()
         self.feat_dim = feat_dim; self.d = d; self.heads = heads; self.layers = layers; self.dropout = dropout
         self.feat_ver = int(feat_ver)
         self.type_aware = bool(type_aware)
+        self.type_ctx_dim = TYPE_CTX_DIM if self.feat_ver == FEAT_VER else 0
         self.tok = nn.Embedding(V, EMB)
-        self.inp = nn.Linear(feat_dim + EMB, d)
+        self.type_enc = TypeBiEncoder(TYPE_CTX_DIM) if self.type_ctx_dim > 0 else None
+        self.inp = nn.Linear(feat_dim + EMB + self.type_ctx_dim, d)
         self.blocks = nn.ModuleList([Block(d, heads, dropout) for _ in range(layers)])
         self.ln = nn.LayerNorm(d); self.head = nn.Linear(d, V); self.drop = nn.Dropout(dropout)
         if self.type_aware:
@@ -284,9 +299,19 @@ class AttnChartModel(nn.Module):
         self.register_buffer('pe', pe)
         self.grad_ckpt = False     # True 时每个 Block 用梯度检查点 (用算力换内存; 4GB 的 CPU 机必需)
 
-    def _inp(self, feats, ptok, ntype=None):
+    def encode_types(self, ntype, mask=None):
+        if self.type_enc is None:
+            return None
+        return self.type_enc(ntype, mask)
+
+    def _inp(self, feats, ptok, ntype=None, type_ctx=None):
         e = self.tok(ptok.clamp(min=0)) * (ptok >= 0).unsqueeze(-1).float()
-        h = self.inp(torch.cat([feats, e], -1))
+        parts = [feats, e]
+        if self.type_ctx_dim > 0:
+            if type_ctx is None:
+                type_ctx = feats.new_zeros(feats.shape[0], feats.shape[1], self.type_ctx_dim)
+            parts.append(type_ctx)
+        h = self.inp(torch.cat(parts, -1))
         if self.type_aware and ntype is not None:
             h = h + self.type_emb(ntype.clamp(0, 3).long())
         return h
@@ -301,21 +326,22 @@ class AttnChartModel(nn.Module):
             out = out + allt.gather(2, idx).squeeze(2)
         return out
 
-    def forward(self, feats, ptok, ntype=None):
+    def forward(self, feats, ptok, ntype=None, mask=None):
         B, T, _ = feats.shape
-        x = self._inp(feats, ptok, ntype) + self.pe[:T][None]
-        mask = torch.triu(torch.full((T, T), float('-inf'), device=x.device), diagonal=1)
+        tctx = self.encode_types(ntype, mask) if (self.type_ctx_dim > 0 and ntype is not None) else None
+        x = self._inp(feats, ptok, ntype, tctx) + self.pe[:T][None]
+        amask = torch.triu(torch.full((T, T), float('-inf'), device=x.device), diagonal=1)
         for blk in self.blocks:
             if self.grad_ckpt and self.training:
-                x = checkpoint(lambda xx, b=blk: b(xx, mask)[0], x, use_reentrant=False)
+                x = checkpoint(lambda xx, b=blk: b(xx, amask)[0], x, use_reentrant=False)
             else:
-                x, _ = blk(x, mask)
+                x, _ = blk(x, amask)
         return self._logits(x, ntype)
 
-    def forward_step(self, feats, ptok, past=None, ntype=None):
-        """feats [B,1,F], ptok [B,1] → logits [B,1,V], 新 past"""
+    def forward_step(self, feats, ptok, past=None, ntype=None, type_ctx=None):
+        """feats [B,1,F], ptok [B,1] → logits [B,1,V], 新 past; v4 的 type_ctx 由全曲 type 骨架预先编码好后逐音传入"""
         pos = past[0][0].shape[2] if past is not None else 0
-        x = self._inp(feats, ptok, ntype) + self.pe[pos:pos + 1][None]
+        x = self._inp(feats, ptok, ntype, type_ctx) + self.pe[pos:pos + 1][None]
         new = []
         for k, blk in enumerate(self.blocks):
             x, nk = blk(x, None, past=past[k] if past is not None else None, use_cache=True); new.append(nk)
@@ -444,7 +470,7 @@ def _eval_attn(model, songs, batch=2):
             f, pt, y, msk, ts = _pad_batch(songs[s:s + batch])
             f = torch.from_numpy(f).to(DEV); pt = torch.from_numpy(pt).to(DEV); y = torch.from_numpy(y).to(DEV); msk = torch.from_numpy(msk).to(DEV)
             ts = torch.from_numpy(ts).to(DEV)
-            lg = model(f, pt, ts)
+            lg = model(f, pt, ts, msk)
             ce += float((F.cross_entropy(lg.reshape(-1, V), y.clamp(min=0).reshape(-1), reduction='none').reshape_as(y) * msk).sum().cpu())
             hit += float(((lg.argmax(-1) == y) & msk).sum().cpu()); tot += float(msk.sum().cpu())
     model.train(); return dict(ce=ce / max(tot, 1), top1=hit / max(tot, 1), n=int(tot))
@@ -541,7 +567,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
     if max_song: tr = sorted(tr, key=lambda s: len(s['y']))[:max_song]; va = sorted(va, key=lambda s: len(s['y']))[:2]
     print(f'设备: {DEV}; 训练曲 {len(tr)} (总音 {sum(len(s["y"]) for s in tr)}), 验证曲 {len(va)}; 特征 {fdim} 维 (feat_ver={feat_ver}); '
           f'type分头={"开" if type_aware else "关"}, 局部乐段上下文={"开" if use_sec else "关"}; '
-          + ('未来type=8音×4+同type连串长度(不封顶, 不看拍距/相位/全曲真值曲风); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
+          + ('全曲type=双向GRU(32维)+同type连串长度(不封顶, 无固定窗口, 不看拍距/相位/全曲真值曲风); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
           + f'短歌演练: 孤立单音{[int(v) for v in short_cnt["single"]]} (Tap/Drag/Hold/Flick) + 同拍Tap+Drag双音{short_cnt["pair"]} 条, short_w={short_w}, short_B={short_B}; '
           + f'重合罚 λ={pen_lambda} (同拍<{pen_sb}格, Hold±{pen_hold}格, Drag免罚); 位置重心罚 w={pos_w} (E[x] 对真 x 均方/64); '
           f'竖条罚 λ={col_lambda} (同列照抄上一列就罚, 真谱纵连也照罚); 块形罚 w={shape_w} (4音块相对走位); '
@@ -568,7 +594,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
         if needP: xg = ob[j]; Pp = ob[j + 1]; j += 2
         f = torch.from_numpy(f).to(DEV); pt = torch.from_numpy(pt).to(DEV); y = torch.from_numpy(y).to(DEV); msk = torch.from_numpy(msk).to(DEV)
         ts = torch.from_numpy(ts).to(DEV)
-        lg = model(f, pt, ts)
+        lg = model(f, pt, ts, msk)
         ce = (F.cross_entropy(lg.reshape(-1, V), y.clamp(min=0).reshape(-1), reduction='none').reshape_as(y) * msk).sum() / msk.sum()
         pen = torch.zeros((), device=DEV); pos = torch.zeros((), device=DEV); pen_sc = torch.zeros((), device=DEV); shape = torch.zeros((), device=DEV)
         bnd_pen = torch.zeros((), device=DEV)
@@ -623,7 +649,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
             ob2 = _pad_batch(ss2); fs, pts, ys, msks, tss = ob2[:5]
             fs = torch.from_numpy(fs).to(DEV); pts = torch.from_numpy(pts).to(DEV); ys = torch.from_numpy(ys).to(DEV)
             msks = torch.from_numpy(msks).to(DEV); tss = torch.from_numpy(tss).to(DEV)
-            lgs = model(fs, pts, tss)
+            lgs = model(fs, pts, tss, msks)
             ce_short = (F.cross_entropy(lgs.reshape(-1, V), ys.clamp(min=0).reshape(-1), reduction='none').reshape_as(ys) * msks).sum() / msks.sum()
             loss = loss + short_w * ce_short
         opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step()
@@ -671,8 +697,12 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
     L = ac.L; C = ac.C; NB = ac.NB; N_REF = ac.N_REF
     feat_ver = int(getattr(model, 'feat_ver', FEAT_V3))
     refs = ac.rhythm_refs(b, t, N_REF)
+    type_ctx_all = None
     if feat_ver == FEAT_VER:
-        TW = type_windows_v4(t); RA = type_run_ahead_v4(t)
+        RA = type_run_ahead_v4(t)
+        with torch.no_grad():
+            nt_all = torch.tensor(t, dtype=torch.long, device=DEV)[None]
+            type_ctx_all = model.encode_types(nt_all, torch.ones_like(nt_all, dtype=torch.bool))[0]
     else:
         RF = dc.rhythm_feats(b, t).astype(np.float32)
         RW = np.zeros((n, L, 8), np.float32)
@@ -697,7 +727,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
         px = out[i - 1] / 8.0 if i > 0 else 0.0
         pv = 1.0 if i > 0 else 0.0
         if feat_ver == FEAT_VER:
-            # 与 _song_features_v4 同顺序 (155): 未来type32+连串1+近8步走位8+过去8音type32+乐段24+直方图32+先例8+上一条2+块进度16
+            # 与 _song_features_v4 同顺序 (123): 连串1+近8步走位8+过去8音type32+乐段24+直方图32+先例8+上一条2+块进度16; 全曲 type 由模型内双向编码器另给 32
             TR = np.zeros(TRAJ_N, np.float32)
             m = min(TRAJ_N, i - 1)
             for jj in range(m):
@@ -707,7 +737,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
             m = min(PAST_N, i)
             for jj in range(m):
                 PT[PAST_N - m + jj, t[i - m + jj]] = 1.0
-            f = np.concatenate([TW[i], RA[i], TR, PT.ravel(), sec_vec_at(out, t, i), hist,
+            f = np.concatenate([RA[i], TR, PT.ravel(), sec_vec_at(out, t, i), hist,
                                 ref_x / 8.0, ref_ok.astype(np.float32), [px, pv], stepoh[ii]]).astype(np.float32)
         else:
             parts = [RW[i], z, hist, ref_x / 8.0, ref_ok.astype(np.float32), [px, pv], stepoh[ii]]
@@ -716,8 +746,9 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
         feat_t = torch.from_numpy(f)[None, None].to(DEV)
         pt = int(toks[i - 1]) if i > 0 else -1
         nt = torch.tensor([[int(t[i])]], dtype=torch.long, device=DEV) if need_ntype else None
+        tctx_t = type_ctx_all[i][None, None] if type_ctx_all is not None else None
         with torch.no_grad():
-            logits_t, past = model.forward_step(feat_t, torch.tensor([[pt]], dtype=torch.long, device=DEV), past, ntype=nt)
+            logits_t, past = model.forward_step(feat_t, torch.tensor([[pt]], dtype=torch.long, device=DEV), past, ntype=nt, type_ctx=tctx_t)
         logits = logits_t[0, 0].detach().cpu().numpy() / temp
         # CTX 与训练一致: 按 16 音块起点取之前 C 条, 不能用滚动最近 C 条
         ctx_x = np.zeros(C); ctx_ok = np.zeros(C, bool)
