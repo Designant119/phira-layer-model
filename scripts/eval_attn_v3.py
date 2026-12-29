@@ -13,7 +13,11 @@ def evaluate(ckpt, batch=2, limit=None):
     m, ck = A.load_attn(ckpt)
     z = np.load(os.path.join(A.dc.W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
     charts = dc.load_charts(os.path.join(A.dc.W, A.DATA_CSV))
-    for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
+    for c in charts:
+        # 与训练同一套 (beat, x) 重排，tail 必须一起搬，否则 Hold 尾拍会错位
+        o = np.lexsort((np.asarray(c['x'], float), np.asarray(c['b'], float)))
+        c['x'] = np.asarray(c['x'], float)[o]; c['b'] = np.asarray(c['b'], float)[o]; c['t'] = np.asarray(c['t'], int)[o]
+        if c.get('tail') is not None: c['tail'] = np.asarray(c['tail'], float)[o]
     trc, va, te = ac.split3([c['file'] for c in charts])
     use_sec = (getattr(m, 'feat_ver', A.FEAT_V3) == A.FEAT_VER) or (m.feat_dim > A.BASE_F_DIM)
     feat_ver = getattr(m, 'feat_ver', A.FEAT_V3)

@@ -521,10 +521,12 @@ def _make_short_item(name, diff, x, b, t, tail, mu, sd, feat_ver, pen_lambda, ne
     return it
 
 
-def _build_short_pool(charts, mu, sd, feat_ver=FEAT_VER, pen_lambda=5.0, pen_sb=3.0, pen_hold=1.5, pen_tick=0.02, needP=True):
+def _build_short_pool(charts, mu, sd, feat_ver=FEAT_VER, pen_lambda=5.0, pen_sb=3.0, pen_hold=1.5, pen_tick=0.02, needP=True,
+                      tick_tol=0.02):
     """从给定训练曲抽短歌演练样本 (v4 only):
        - 孤立单音: 同拍只有它, 且到前后最近其它音的拍距 >= 2.0; 四类都收, 保留原 x 当标签
        - 同拍 Tap+Drag 双音: 同拍恰好两条, 一 Tap 一 Drag; 保留两条原 x 当标签
+    同拍分组与模型 same_beat_v4 / 采样一致，用 tick_tol 容差而不是精确相等 (真谱同拍偶有微差).
     x 只进 y/F/P/xg 监督; 输入特征只含因果历史和给定 type, 不计算任何全曲 x 统计.
     """
     if int(feat_ver) != FEAT_VER:
@@ -534,12 +536,14 @@ def _build_short_pool(charts, mu, sd, feat_ver=FEAT_VER, pen_lambda=5.0, pen_sb=
         x = np.asarray(c['x'], float); b = np.asarray(c['b'], float); t = np.asarray(c['t'], int)
         tl = c.get('tail'); n = len(x)
         if n == 0: continue
-        for bb in np.unique(b):
-            idx = np.where(b == bb)[0]
-            if len(idx) == 1:
-                i = int(idx[0])
+        i = 0
+        while i < n:
+            bb = float(b[i]); j = i + 1
+            while j < n and float(b[j]) - bb <= tick_tol: j += 1
+            cnt = j - i
+            if cnt == 1:
                 prev = bb - b[:i].max() if i > 0 else 999.0
-                nxt = b[i + 1:].min() - bb if i + 1 < n else 999.0
+                nxt = b[j:].min() - bb if j < n else 999.0
                 if prev >= 2.0 and nxt >= 2.0:
                     if t[i] == 2:
                         tail = np.array([tl[i] if tl is not None and np.isfinite(tl[i]) else np.nan], float)
@@ -548,11 +552,12 @@ def _build_short_pool(charts, mu, sd, feat_ver=FEAT_VER, pen_lambda=5.0, pen_sb=
                     pool.append(_make_short_item(c['file'] + f'#short1_{i}', c['diff'], [x[i]], [bb], [t[i]], tail,
                                                  mu, sd, feat_ver, pen_lambda, needP, pen_sb, pen_hold, pen_tick))
                     sc[int(t[i])] += 1
-            elif len(idx) == 2 and set(t[idx].tolist()) == {0, 1}:
-                ii = [int(k) for k in idx]
+            elif cnt == 2 and set(t[i:j].tolist()) == {0, 1}:
+                ii = [i, i + 1]
                 pool.append(_make_short_item(c['file'] + f'#short2_{ii[0]}_{ii[1]}', c['diff'], x[ii], b[ii], t[ii],
                                              np.array([np.nan, np.nan]), mu, sd, feat_ver, pen_lambda, needP, pen_sb, pen_hold, pen_tick))
                 npair += 1
+            i = j
     return pool, dict(single=sc, pair=npair)
 
 
@@ -812,12 +817,12 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
                 j = i - 1; same = []
                 while j >= 0 and abs(b[j] - b[i]) <= tick_tol: same.append(out[j]); j -= 1
                 if same: p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < sb_min] = 0.0
-            if active_holds and t[i] != 1:   # Drag(t==1) 允许穿过 Hold 身体 (用户口径: 丑但没事); 其余类型照挡
+            if active_holds:
                 active_holds[:] = [h for h in active_holds if b[i] < h[0] - 1e-9]
-                if active_holds:
-                    hx = np.asarray([h[1] for h in active_holds])
-                    q = p.copy(); q[np.abs(xt[:, None] - hx[None, :]).min(1) < hold_clear] = 0.0
-                    if q.sum() > 0: p = q      # 全被挡光就退回(理论上碰不到)
+            if active_holds and t[i] != 1:   # Drag(t==1) 允许穿过 Hold 身体 (用户口径: 丑但没事); 其余类型照挡
+                hx = np.asarray([h[1] for h in active_holds])
+                q = p.copy(); q[np.abs(xt[:, None] - hx[None, :]).min(1) < hold_clear] = 0.0
+                if q.sum() > 0: p = q          # 全被挡光就退回(理论上碰不到)
         ps = p.sum()
         if ps <= 0:
             # 保底只在界内且结构合法的 token 里均匀抽, 不把越界/被掩码的 token 放回来
@@ -856,7 +861,8 @@ def _cmd_smoke(args):
     charts = dc.load_charts(os.path.join(dc.W, DATA_CSV))
     c = [c for c in charts if c['file'].startswith('DerSchneid') and c['diff'] == 'IN'][0]
     st = song_traits(c['x'], c['b'], c['t']).tolist()
-    x = sample_chart_attn(m, ck, c['b'], c['t'], st, 1, calib=None)
+    x = sample_chart_attn(m, ck, c['b'], c['t'], st, 1, calib=None, tail=c.get('tail'))
+    assert len(x) == len(c['b']) and np.isfinite(x).all() and np.abs(x).max() <= 8.01
     print('smoke sample ok:', len(x), np.round(x[:6], 2), flush=True)
     for nm, bb, tt in [('single-Drag', [0.0], [1]), ('single-Tap', [0.0], [0]), ('single-Flick', [0.0], [3]),
                        ('pair-Tap-Drag', [0.0, 0.0], [0, 1]), ('pair-Drag-Tap', [0.0, 0.0], [1, 0])]:

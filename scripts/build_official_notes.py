@@ -22,7 +22,7 @@
      不同判定线投影到不同屏幕 x 的音符即使原始 time/positionX/type 相同也保留，
      例如多条平移/旋转判定线同拍的对称多押）
   * 判定线旋转角超过 30° 的音符整条去掉（角度先归一到 [-180,180) 再取绝对值；
-    Hold 检查头、尾以及整个持续区间内所有旋转事件断点，任一点超 30° 就整条去掉）
+    Hold 检查头、尾、整个持续区间内所有旋转事件断点及段内跨 ±180° 的回绕，任一点超 30° 就整条去掉）
   * 投影后只保留 |x| <= 7.9 的音符，和训练/采样安全边界一致
   * 曲级 file 名优先映射回旧 step3 文件名，保持 split_frozen 的冻结测试/验证不泄漏；
     新官谱曲（旧切分表里没有）用独立 file 名归入训练
@@ -163,14 +163,37 @@ def _screen_x_cells(line_x_norm, theta_deg, position_x):
 
 
 def _max_abs_rot_deg(curve, t0, t1):
-    """区间 [t0,t1] 内归一化旋转角绝对值的最大值；旋转轨分段线性，检查端点和所有事件断点即可。"""
+    """区间 [t0,t1] 内归一化旋转角绝对值的最大值。
+
+    旋转轨是分段线性；除事件断点外，还要检查每段内部是否跨过 180° 的奇数倍
+    （例如原始角度从 350° 匀速转到 10°，端点归一化后只有 ±10°，中间却经过 180°）。
+    """
     if not curve:
         return 0.0
     starts, ends = curve[0], curve[1]
-    pts = [t0, t1]
-    pts.extend(s for s in starts if t0 < s < t1)
-    pts.extend(e for e in ends if t0 < e < t1)
-    return max(abs(_norm_deg(_curve_val(curve, t, 0.0))) for t in pts)
+    pts = [float(t0), float(t1)]
+    pts.extend(float(s) for s in starts if t0 < s < t1)
+    pts.extend(float(e) for e in ends if t0 < e < t1)
+    pts = sorted(set(pts))
+    mx = 0.0
+    for t in pts:
+        mx = max(mx, abs(_norm_deg(_curve_val(curve, t, 0.0))))
+    for a, b in zip(pts, pts[1:]):
+        if b - a <= 1e-9:
+            continue
+        eps = (b - a) * 1e-7
+        ya = _curve_val(curve, a + eps, 0.0)
+        yb = _curve_val(curve, b - eps, 0.0)
+        lo, hi = (ya, yb) if ya <= yb else (yb, ya)
+        # 是否存在奇数 m 使 lo <= 180*m <= hi；存在则归一化角在这段内达到 ±180°
+        m0 = math.ceil(lo / 180.0 - 1e-12)
+        if m0 % 2 == 0:
+            m0 += 1
+        m1 = math.floor(hi / 180.0 + 1e-12)
+        if m0 <= m1:
+            return 180.0
+        mx = max(mx, abs(_norm_deg(ya)), abs(_norm_deg(yb)))
+    return mx
 
 
 def parse_rpe(d):
@@ -298,7 +321,7 @@ def main():
             'note_x_cells_per_X': NOTE_X_CELLS,
             'line_x': 'judgeLineMoveEvents linear interp of start/end (v3 normalized 0..1; v1 1000*x+y decoded x/880; other center-origin 0.1H)',
             'theta': 'judgeLineRotateEvents linear interp of start/end, degrees counterclockwise; normalized to [-180,180)',
-            'filter': '|projected screen x| <= 7.9; |normalized theta| <= 30 (Holds checked at head/tail and all rotate-event breakpoints inside their duration)',
+            'filter': '|projected screen x| <= 7.9; |normalized theta| <= 30 (Holds checked at head/tail, all rotate-event breakpoints inside duration, and wrap crossings through odd multiples of 180)',
             'max_rot_deg': MAX_ROT_DEG,
         },
         'charts': info,
