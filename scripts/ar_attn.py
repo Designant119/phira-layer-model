@@ -275,15 +275,50 @@ class TypeBiEncoder(nn.Module):
         return out * mask[..., None].float()
 
 
+class TypeTransformerEncoder(nn.Module):
+    """只吃 type 骨架的双向 Transformer: 每个位置直接看全曲前后 type, 不看任何位置 x. 无定长窗口截断."""
+    def __init__(self, out_dim=TYPE_CTX_DIM, emb_dim=16, d_model=32, heads=4, layers=2, ff=64, dropout=0.1, max_len=8192):
+        super().__init__()
+        assert out_dim == d_model, (out_dim, d_model)
+        self.emb = nn.Embedding(4, emb_dim)
+        self.proj = nn.Linear(emb_dim, d_model)
+        layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=heads, dim_feedforward=ff,
+                                           dropout=dropout, activation='gelu', batch_first=True, norm_first=True)
+        self.enc = nn.TransformerEncoder(layer, num_layers=layers, enable_nested_tensor=False)
+        self.ln = nn.LayerNorm(d_model)
+        self.max_len = int(max_len)
+        pe = torch.zeros(max_len, d_model); pos = torch.arange(max_len)[:, None].float()
+        div = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
+        pe[:, 0::2] = torch.sin(pos * div); pe[:, 1::2] = torch.cos(pos * div)
+        self.register_buffer('pe', pe)
+
+    def forward(self, ntype, mask=None):
+        B, T = ntype.shape
+        assert T <= self.max_len, (T, self.max_len)
+        x = self.proj(self.emb(ntype.clamp(0, 3).long())) + self.pe[:T][None]
+        if mask is None:
+            mask = torch.ones((B, T), dtype=torch.bool, device=ntype.device)
+        else:
+            mask = mask.bool()
+        x = self.enc(x, src_key_padding_mask=~mask)
+        return self.ln(x) * mask[..., None].float()
+
+
 class AttnChartModel(nn.Module):
-    def __init__(self, feat_dim=F_DIM, d=256, heads=4, layers=4, dropout=0.2, max_len=8192, type_aware=True, feat_ver=FEAT_VER):
+    def __init__(self, feat_dim=F_DIM, d=256, heads=4, layers=4, dropout=0.2, max_len=8192, type_aware=True, feat_ver=FEAT_VER, type_enc='transformer'):
         super().__init__()
         self.feat_dim = feat_dim; self.d = d; self.heads = heads; self.layers = layers; self.dropout = dropout
         self.feat_ver = int(feat_ver)
         self.type_aware = bool(type_aware)
+        self.type_enc_kind = str(type_enc)
+        assert self.type_enc_kind in ('transformer', 'gru'), self.type_enc_kind
         self.type_ctx_dim = TYPE_CTX_DIM if self.feat_ver == FEAT_VER else 0
         self.tok = nn.Embedding(V, EMB)
-        self.type_enc = TypeBiEncoder(TYPE_CTX_DIM) if self.type_ctx_dim > 0 else None
+        if self.type_ctx_dim > 0:
+            self.type_enc = (TypeTransformerEncoder(TYPE_CTX_DIM, max_len=max_len) if self.type_enc_kind == 'transformer'
+                             else TypeBiEncoder(TYPE_CTX_DIM))
+        else:
+            self.type_enc = None
         self.inp = nn.Linear(feat_dim + EMB + self.type_ctx_dim, d)
         self.blocks = nn.ModuleList([Block(d, heads, dropout) for _ in range(layers)])
         self.ln = nn.LayerNorm(d); self.head = nn.Linear(d, V); self.drop = nn.Dropout(dropout)
@@ -353,6 +388,7 @@ def save_attn(path, model, ema, step, val, mu, sd, style_table=None):
                     layers=model.layers, dropout=model.dropout, feat_dim=model.feat_dim,
                     feat_ver=int(getattr(model, 'feat_ver', FEAT_V3)), step=step, val=val,
                     type_aware=bool(getattr(model, 'type_aware', False)),
+                    type_enc=str(getattr(model, 'type_enc_kind', 'gru')),
                     use_sec=bool(model.feat_dim == F_DIM_V3),
                     mu=np.asarray(mu), sd=np.asarray(sd),
                     style_table=style_table if style_table is not None else []), path)
@@ -362,7 +398,8 @@ def load_attn(path, dev=None):
     ck = torch.load(path, map_location='cpu', weights_only=False)
     feat_ver = int(ck.get('feat_ver', FEAT_V3))
     m = AttnChartModel(ck['feat_dim'], ck['d'], ck['heads'], ck['layers'], ck.get('dropout', 0.0), max_len=8192,
-                       type_aware=ck.get('type_aware', False), feat_ver=feat_ver)
+                       type_aware=ck.get('type_aware', False), feat_ver=feat_ver,
+                       type_enc=ck.get('type_enc', 'gru'))
     m.load_state_dict(ck['ema'] if 'ema' in ck else ck['state']); m.eval(); m.to(dev or DEV); return m, ck
 
 
@@ -528,7 +565,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
                seed=0, out=None, eval_every=500, log_every=25, threads=2, max_song=None, save_last=True, resume=None, grad_ckpt=False, mirror=False,
                pen_lambda=5.0, pen_sb=3.0, pen_hold=1.5, pen_tick=0.02, pos_w=1.0, col_lambda=5.0,
                type_aware=True, use_sec=True, shape_w=0.5, bnd_w=2.0, bnd=6.5, pen_warmup=0, feat_ver=FEAT_VER,
-               short_w=0.05, short_B=8):
+               short_w=0.05, short_B=8, type_enc='transformer'):
     torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
     out = out or os.path.join(dc.W, 'models', 'ar_attn.pt')
     z = np.load(os.path.join(dc.W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
@@ -567,13 +604,13 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
     if max_song: tr = sorted(tr, key=lambda s: len(s['y']))[:max_song]; va = sorted(va, key=lambda s: len(s['y']))[:2]
     print(f'设备: {DEV}; 训练曲 {len(tr)} (总音 {sum(len(s["y"]) for s in tr)}), 验证曲 {len(va)}; 特征 {fdim} 维 (feat_ver={feat_ver}); '
           f'type分头={"开" if type_aware else "关"}, 局部乐段上下文={"开" if use_sec else "关"}; '
-          + ('全曲type=双向GRU(32维)+同type连串长度(不封顶, 无固定窗口, 不看拍距/相位/全曲真值曲风); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
+          + (f'全曲type={"双向Transformer" if type_enc == "transformer" else "双向GRU"}(32维)+同type连串长度(不封顶, 无固定窗口, 不看拍距/相位/全曲真值曲风); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
           + f'短歌演练: 孤立单音{[int(v) for v in short_cnt["single"]]} (Tap/Drag/Hold/Flick) + 同拍Tap+Drag双音{short_cnt["pair"]} 条, short_w={short_w}, short_B={short_B}; '
           + f'重合罚 λ={pen_lambda} (同拍<{pen_sb}格, Hold±{pen_hold}格, Drag免罚); 位置重心罚 w={pos_w} (E[x] 对真 x 均方/64); '
           f'竖条罚 λ={col_lambda} (同列照抄上一列就罚, 真谱纵连也照罚); 块形罚 w={shape_w} (4音块相对走位); '
           f'边界罚 w={bnd_w} (安全线 ±{bnd:g} 格, 超出按超量平方+界外概率罚); 建特征 {time.time()-t0:.0f}s', flush=True)
-    model = AttnChartModel(fdim, d, heads, layers, dropout, type_aware=type_aware, feat_ver=feat_ver).to(DEV)
-    ema = AttnChartModel(fdim, d, heads, layers, dropout, type_aware=type_aware, feat_ver=feat_ver).to(DEV); ema.load_state_dict(model.state_dict())
+    model = AttnChartModel(fdim, d, heads, layers, dropout, type_aware=type_aware, feat_ver=feat_ver, type_enc=type_enc).to(DEV)
+    ema = AttnChartModel(fdim, d, heads, layers, dropout, type_aware=type_aware, feat_ver=feat_ver, type_enc=type_enc).to(DEV); ema.load_state_dict(model.state_dict())
     if grad_ckpt: model.grad_ckpt = True; print('梯度检查点: 开', flush=True)
     for p in ema.parameters(): p.requires_grad_(False)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
@@ -829,7 +866,7 @@ def _cmd_train(args):
                pen_lambda=args.pen_lambda, pen_sb=args.pen_sb, pen_hold=args.pen_hold, pen_tick=args.pen_tick, pos_w=args.pos_w,
                col_lambda=args.col_lambda, type_aware=args.type_aware, use_sec=args.use_sec, shape_w=args.shape_w,
                bnd_w=args.bnd_w, bnd=args.bnd, pen_warmup=args.pen_warmup, feat_ver=args.feat_ver,
-               short_w=args.short_w, short_B=args.short_B)
+               short_w=args.short_w, short_B=args.short_B, type_enc=args.type_enc)
 
 
 def _cmd_sample(args):
@@ -873,6 +910,7 @@ if __name__ == '__main__':
     s2.add_argument('--bnd_w', type=float, default=2.0); s2.add_argument('--bnd', type=float, default=6.5)
     s2.add_argument('--short_w', type=float, default=0.05); s2.add_argument('--short_B', type=int, default=8)
     s2.add_argument('--feat_ver', type=int, default=FEAT_VER)
+    s2.add_argument('--type_enc', choices=['transformer', 'gru'], default='transformer')
     s2.add_argument('--no_type_aware', action='store_false', dest='type_aware', default=True)
     s2.add_argument('--no_sec', action='store_false', dest='use_sec', default=True)
     s2.set_defaults(fn=_cmd_train)
