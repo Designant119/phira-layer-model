@@ -6,19 +6,20 @@
   - 仍是同一个 176 词的位置写法 (token) 词表: 标签用 ar_core.encode_chunk 按 16 音一块编码 (与 v5 完全同口径);
   - 采样时的掩码/规则 (ctx/lag/ref 合法位, 边界 ±7.9, 同拍最小间距 sb_min, 校准表) 与 sample_chart_cal 一致。
 
-每个位置 i 的 v4 输入特征 (F_DIM=161, 另加 16 维“上一条 token 嵌入”; v3 旧权重仍按 feat_ver=3 兼容):
+每个位置 i 的 v4 输入特征 (F_DIM=155, 另加 16 维“上一条 token 嵌入”; v3 旧权重仍按 feat_ver=3 兼容):
   未来type: 往后看 TYPE_N=8 个音 × 4 type one-hot                        = 32
   连串长度: log1p(当前音起同 type 连续音数), 不封顶                        = 1
   近8步走位: 过去最多 8 步 dx/8 (不含当前待预测步, 从旧到新)           = 8
   过去8音  : type one-hot (从旧到新)                                    = 32
   乐段sec  : 过去 8/32 音统计 + type 占比/同类型同列率                   = 24
-  style    : 6 维曲风 z 分数                                            = 6
   hist     : 32 桶 (0.5 格一桶) 前 i 条位置直方图                       = 32
   refs     : 同节奏先例 4 条 位置/8 + 有效位                            = 8
   prev_x/8, prev_valid                                                   = 2
   step_in_chunk: (i % 16) one-hot                                        = 16
-→ 再拼接 16 维上一条 token 嵌入, 加当前 type 嵌入; Linear(177→d) → N 层因果 Transformer → 分 type 输出头 (176 词)
-v4 已不喂拍距和小节相位, 未来只看 type 和同 type 连串长度; 容量全部给位置历史/type 连续性/乐段状态.
+→ 再拼接 16 维上一条 token 嵌入, 加当前 type 嵌入; Linear(171→d) → N 层因果 Transformer → 分 type 输出头 (176 词)
+v4 已不喂拍距、小节相位和全曲真值曲风统计, 未来只看 type 和同 type 连串长度; 容量全部给位置历史/type 连续性/乐段状态.
+短歌演练样本 (`_build_short_pool`) 只从训练曲抽: 前后空 >=2 拍的孤立单音, 以及同拍 Tap+Drag 双音; 特征仍只用因果历史和给定 type,
+目标 x 只作标签, 不参与输入统计.
 
 用法:
   python3 scripts/ar_attn.py smoke                       # CPU 小尺寸冒烟 (训练 + 采样)
@@ -53,7 +54,7 @@ TRAJ_N = 8                                                      # 最近 8 步�
 TRAJ_DIM = TRAJ_N                                               # 8
 PAST_N = 8                                                      # 过去 8 个音的 type one-hot
 PAST_TYPE_DIM = PAST_N * 4                                      # 32
-F_DIM = TYPE_DIM + RUN_DIM + TRAJ_DIM + PAST_TYPE_DIM + SEC_DIM + 6 + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 161
+F_DIM = TYPE_DIM + RUN_DIM + TRAJ_DIM + PAST_TYPE_DIM + SEC_DIM + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 155 (v4 去掉全曲曲风泄漏 6 维)
 
 
 # ------------------------------------------------------------------ 局部乐段上下文
@@ -198,8 +199,10 @@ def _song_features_v3(c, mu, sd, use_sec=True):
 
 
 def _song_features_v4(c, mu, sd):
-    """v4 特征 (161 维): 未来只看 type 窗 + 同 type 连串长度, 不喂拍距/相位; 重心给近 8 步走位/过去 8 音 type/乐段状态/history.
-    顺序: 未来type32 + 连串1 + 近8步dx8 + 过去8音type32 + 乐段sec24 + 曲风6 + 直方图32 + 同节奏先例8 + 上一条2 + 块进度16.
+    """v4 特征 (155 维): 未来只看 type 窗 + 同 type 连串长度, 不喂拍距/相位/全曲真值曲风统计;
+    重心给近 8 步走位/过去 8 音 type/乐段状态/history.
+    顺序: 未来type32 + 连串1 + 近8步dx8 + 过去8音type32 + 乐段sec24 + 直方图32 + 同节奏先例8 + 上一条2 + 块进度16.
+    mu/sd 仅为兼容旧调用保留; v4 不再使用任何全曲 x 摘要 (避免训练偷看答案, 也让采样与训练同分布).
     """
     x = np.asarray(c['x'], np.float64); b = np.asarray(c['b'], np.float64); t = np.asarray(c['t'], np.int64)
     n = len(x); L = ac.L; C = ac.C; NB = ac.NB; N_REF = ac.N_REF
@@ -207,8 +210,6 @@ def _song_features_v4(c, mu, sd):
     TR = recent_traj_v4(x)
     PT = past_types_v4(t)
     SEC = sec_features(x, b, t)
-    z = ((song_traits(x, b, t) - mu) / sd).astype(np.float32)
-    Z = np.tile(z[None], (n, 1))
     binit = np.clip(((x + 8.0) // 0.5).astype(int), 0, NB - 1)
     oh = np.zeros((n, NB), np.float32); oh[np.arange(n), binit] = 1.0
     cs = np.cumsum(oh, 0)
@@ -222,7 +223,7 @@ def _song_features_v4(c, mu, sd):
     px = np.zeros((n, 1), np.float32); px[1:, 0] = (x[:-1] / 8.0).astype(np.float32)
     pv = np.zeros((n, 1), np.float32); pv[1:, 0] = 1.0
     SO = np.eye(L, dtype=np.float32)[np.arange(n) % L]
-    feats = np.concatenate([TW, RA, TR, PT, SEC, Z, H, rx, rk, px, pv, SO], 1).astype(np.float32)
+    feats = np.concatenate([TW, RA, TR, PT, SEC, H, rx, rk, px, pv, SO], 1).astype(np.float32)
     assert feats.shape[1] == F_DIM, feats.shape
     return dict(feats=feats, y=_token_labels(x, b, t, refs))
 
@@ -449,10 +450,59 @@ def _eval_attn(model, songs, batch=2):
     model.train(); return dict(ce=ce / max(tot, 1), top1=hit / max(tot, 1), n=int(tot))
 
 
+def _make_short_item(name, diff, x, b, t, tail, mu, sd, feat_ver, pen_lambda, needP, pen_sb, pen_hold, pen_tick):
+    """构造一条短歌训练项; x 只进监督字段 (y/F/P/xg), 不进输入特征 (v4 特征无全曲 x 摘要)."""
+    x = np.asarray(x, float); b = np.asarray(b, float); t = np.asarray(t, int)
+    c = dict(x=x, b=b, t=t, tail=tail)
+    it = dict(file=name, diff=diff, t=t.copy(), **song_features(c, mu, sd, use_sec=True, feat_ver=feat_ver))
+    if pen_lambda > 0:
+        it['F'] = overlap_forbidden(x, b, t, tail, sb_min=pen_sb, hold_clear=pen_hold, tick_tol=pen_tick)
+    if needP:
+        it['P'] = _token_positions(x, ac.rhythm_refs(b, t, ac.N_REF)).astype(np.float16)
+        it['xg'] = x.astype(np.float32)
+    return it
+
+
+def _build_short_pool(charts, mu, sd, feat_ver=FEAT_VER, pen_lambda=5.0, pen_sb=3.0, pen_hold=1.5, pen_tick=0.02, needP=True):
+    """从给定训练曲抽短歌演练样本 (v4 only):
+       - 孤立单音: 同拍只有它, 且到前后最近其它音的拍距 >= 2.0; 四类都收, 保留原 x 当标签
+       - 同拍 Tap+Drag 双音: 同拍恰好两条, 一 Tap 一 Drag; 保留两条原 x 当标签
+    x 只进 y/F/P/xg 监督; 输入特征只含因果历史和给定 type, 不计算任何全曲 x 统计.
+    """
+    if int(feat_ver) != FEAT_VER:
+        return [], dict(single=[0, 0, 0, 0], pair=0)
+    pool = []; sc = [0, 0, 0, 0]; npair = 0
+    for c in charts:
+        x = np.asarray(c['x'], float); b = np.asarray(c['b'], float); t = np.asarray(c['t'], int)
+        tl = c.get('tail'); n = len(x)
+        if n == 0: continue
+        for bb in np.unique(b):
+            idx = np.where(b == bb)[0]
+            if len(idx) == 1:
+                i = int(idx[0])
+                prev = bb - b[:i].max() if i > 0 else 999.0
+                nxt = b[i + 1:].min() - bb if i + 1 < n else 999.0
+                if prev >= 2.0 and nxt >= 2.0:
+                    if t[i] == 2:
+                        tail = np.array([tl[i] if tl is not None and np.isfinite(tl[i]) else np.nan], float)
+                    else:
+                        tail = np.array([np.nan], float)
+                    pool.append(_make_short_item(c['file'] + f'#short1_{i}', c['diff'], [x[i]], [bb], [t[i]], tail,
+                                                 mu, sd, feat_ver, pen_lambda, needP, pen_sb, pen_hold, pen_tick))
+                    sc[int(t[i])] += 1
+            elif len(idx) == 2 and set(t[idx].tolist()) == {0, 1}:
+                ii = [int(k) for k in idx]
+                pool.append(_make_short_item(c['file'] + f'#short2_{ii[0]}_{ii[1]}', c['diff'], x[ii], b[ii], t[ii],
+                                             np.array([np.nan, np.nan]), mu, sd, feat_ver, pen_lambda, needP, pen_sb, pen_hold, pen_tick))
+                npair += 1
+    return pool, dict(single=sc, pair=npair)
+
+
 def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=256, heads=4, layers=4,
                seed=0, out=None, eval_every=500, log_every=25, threads=2, max_song=None, save_last=True, resume=None, grad_ckpt=False, mirror=False,
                pen_lambda=5.0, pen_sb=3.0, pen_hold=1.5, pen_tick=0.02, pos_w=1.0, col_lambda=5.0,
-               type_aware=True, use_sec=True, shape_w=0.5, bnd_w=2.0, bnd=6.5, pen_warmup=0, feat_ver=FEAT_VER):
+               type_aware=True, use_sec=True, shape_w=0.5, bnd_w=2.0, bnd=6.5, pen_warmup=0, feat_ver=FEAT_VER,
+               short_w=0.05, short_B=8):
     torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
     out = out or os.path.join(dc.W, 'models', 'ar_attn.pt')
     z = np.load(os.path.join(dc.W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
@@ -486,10 +536,13 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
             trm.append(mi)
     tr = tr + trm
     va = [dict(file=c['file'], diff=c['diff'], t=np.asarray(c['t'], np.int64), **song_features(c, mu, sd, use_sec=use_sec, feat_ver=feat_ver)) for c in charts if c['file'] in va]
+    short_pool, short_cnt = _build_short_pool([c for c in charts if c['file'] in trc], mu, sd, feat_ver=feat_ver,
+                                             pen_lambda=pen_lambda, pen_sb=pen_sb, pen_hold=pen_hold, pen_tick=pen_tick, needP=needP)
     if max_song: tr = sorted(tr, key=lambda s: len(s['y']))[:max_song]; va = sorted(va, key=lambda s: len(s['y']))[:2]
     print(f'设备: {DEV}; 训练曲 {len(tr)} (总音 {sum(len(s["y"]) for s in tr)}), 验证曲 {len(va)}; 特征 {fdim} 维 (feat_ver={feat_ver}); '
           f'type分头={"开" if type_aware else "关"}, 局部乐段上下文={"开" if use_sec else "关"}; '
-          + ('未来type=8音×4+同type连串长度(不封顶, 不看拍距/相位); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
+          + ('未来type=8音×4+同type连串长度(不封顶, 不看拍距/相位/全曲真值曲风); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
+          + f'短歌演练: 孤立单音{[int(v) for v in short_cnt["single"]]} (Tap/Drag/Hold/Flick) + 同拍Tap+Drag双音{short_cnt["pair"]} 条, short_w={short_w}, short_B={short_B}; '
           + f'重合罚 λ={pen_lambda} (同拍<{pen_sb}格, Hold±{pen_hold}格, Drag免罚); 位置重心罚 w={pos_w} (E[x] 对真 x 均方/64); '
           f'竖条罚 λ={col_lambda} (同列照抄上一列就罚, 真谱纵连也照罚); 块形罚 w={shape_w} (4音块相对走位); '
           f'边界罚 w={bnd_w} (安全线 ±{bnd:g} 格, 超出按超量平方+界外概率罚); 建特征 {time.time()-t0:.0f}s', flush=True)
@@ -499,7 +552,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
     for p in ema.parameters(): p.requires_grad_(False)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min)
-    best = (float('inf'), 0); run = acc = runp = runx = runc = runs = runb = 0.0; tt = time.time()
+    best = (float('inf'), 0); run = acc = runp = runx = runc = runs = runb = runs_short = 0.0; tt = time.time()
     print(f'参数 {sum(p.numel() for p in model.parameters()):,}', flush=True)
     start_step = 0
     if resume and os.path.exists(resume):
@@ -564,13 +617,22 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
                     pen_sc = -torch.log1p(-msc[use_sc].clamp(max=1 - 1e-6)).mean()
         pscale = 1.0 if pen_warmup <= 0 else min(1.0, step / float(pen_warmup))   # 先让 CE 把字词学好, 惩罚再慢慢加满, 免得一上来梯度打架
         loss = ce + pscale * (pen_lambda * pen + pos_w * pos + col_lambda * pen_sc + shape_w * shape + bnd_w * bnd_pen)
+        ce_short = torch.zeros((), device=DEV)
+        if short_pool and short_w > 0:
+            ss2 = [short_pool[int(np.random.randint(len(short_pool)))] for _ in range(max(1, int(short_B)))]
+            ob2 = _pad_batch(ss2); fs, pts, ys, msks, tss = ob2[:5]
+            fs = torch.from_numpy(fs).to(DEV); pts = torch.from_numpy(pts).to(DEV); ys = torch.from_numpy(ys).to(DEV)
+            msks = torch.from_numpy(msks).to(DEV); tss = torch.from_numpy(tss).to(DEV)
+            lgs = model(fs, pts, tss)
+            ce_short = (F.cross_entropy(lgs.reshape(-1, V), ys.clamp(min=0).reshape(-1), reduction='none').reshape_as(ys) * msks).sum() / msks.sum()
+            loss = loss + short_w * ce_short
         opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step()
         with torch.no_grad():
             for pe, pm in zip(ema.parameters(), model.parameters()): pe.mul_(0.999).add_(pm, alpha=0.001)
-        run += float(ce.detach()); runp += float(pen.detach()); runx += float(pos.detach()); runc += float(pen_sc.detach()); runs += float(shape.detach()); runb += float(bnd_pen.detach())
+        run += float(ce.detach()); runp += float(pen.detach()); runx += float(pos.detach()); runc += float(pen_sc.detach()); runs += float(shape.detach()); runb += float(bnd_pen.detach()); runs_short += float(ce_short.detach())
         acc += float(((lg.argmax(-1) == y) & msk).sum().cpu()) / max(float(msk.sum().cpu()), 1)
         if step % log_every == 0:
-            print(f'step {step} 训练 CE {run/log_every:.3f} top1 {acc/log_every:.3f} 重合罚 {runp/log_every:.4f} 位置罚 {runx/log_every:.4f} 竖条罚 {runc/log_every:.4f} 块形罚 {runs/log_every:.4f} 边界罚 {runb/log_every:.4f} {(time.time()-tt)/step*1000:.0f} ms/step', flush=True); run = acc = runp = runx = runc = runs = runb = 0.0
+            print(f'step {step} 训练 CE {run/log_every:.3f} top1 {acc/log_every:.3f} 短歌CE {runs_short/log_every:.3f} 重合罚 {runp/log_every:.4f} 位置罚 {runx/log_every:.4f} 竖条罚 {runc/log_every:.4f} 块形罚 {runs/log_every:.4f} 边界罚 {runb/log_every:.4f} {(time.time()-tt)/step*1000:.0f} ms/step', flush=True); run = acc = runp = runx = runc = runs = runb = runs_short = 0.0
         if step % eval_every == 0 or step == steps:
             ev = _eval_attn(ema, va)
             print(f'  >> step {step} 验证 (EMA): CE {ev["ce"]:.3f} top1 {ev["top1"]:.3f}', flush=True)
@@ -595,7 +657,7 @@ def _resolve(i, tok, out, ctx_x, ref_x):
 
 def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min=3.0, same_beat_mask=True,
                       tail=None, hold_clear=1.5, tick_tol=0.02):
-    """全曲逐音采样。b/t: 节奏骨架; style: 原始 6 维曲风; calib: acc.Calib 或 None。返回位置 x [n]。
+    """全曲逐音采样。b/t: 节奏骨架(type/拍点); style: 仅旧 v3 特征和 calib 风格桶使用, v4 不再喂全曲曲风统计; calib: acc.Calib 或 None。返回位置 x [n]。
 
     tail: 每条 Hold 的尾拍(非 Hold 给 nan)。给了就多两道硬掩码:
       - 同拍判定用 tick_tol 容差 (真谱多押常有 1/192 拍的微差, 卡 1e-9 会漏掉)
@@ -635,7 +697,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
         px = out[i - 1] / 8.0 if i > 0 else 0.0
         pv = 1.0 if i > 0 else 0.0
         if feat_ver == FEAT_VER:
-            # 与 _song_features_v4 同顺序: 未来type32+连串1+近8步走位8+过去8音type32+乐段24+曲风6+直方图32+先例8+上一条2+块进度16
+            # 与 _song_features_v4 同顺序 (155): 未来type32+连串1+近8步走位8+过去8音type32+乐段24+直方图32+先例8+上一条2+块进度16
             TR = np.zeros(TRAJ_N, np.float32)
             m = min(TRAJ_N, i - 1)
             for jj in range(m):
@@ -645,7 +707,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
             m = min(PAST_N, i)
             for jj in range(m):
                 PT[PAST_N - m + jj, t[i - m + jj]] = 1.0
-            f = np.concatenate([TW[i], RA[i], TR, PT.ravel(), sec_vec_at(out, t, i), z, hist,
+            f = np.concatenate([TW[i], RA[i], TR, PT.ravel(), sec_vec_at(out, t, i), hist,
                                 ref_x / 8.0, ref_ok.astype(np.float32), [px, pv], stepoh[ii]]).astype(np.float32)
         else:
             parts = [RW[i], z, hist, ref_x / 8.0, ref_ok.astype(np.float32), [px, pv], stepoh[ii]]
@@ -722,6 +784,11 @@ def _cmd_smoke(args):
     st = ck['style_table'][0][2] if len(ck.get('style_table', [])) else np.zeros(6)
     x = sample_chart_attn(m, ck, c['b'], c['t'], st, 1, calib=None)
     print('smoke sample ok:', len(x), np.round(x[:6], 2), flush=True)
+    for nm, bb, tt in [('single-Drag', [0.0], [1]), ('single-Tap', [0.0], [0]), ('single-Flick', [0.0], [3]),
+                       ('pair-Tap-Drag', [0.0, 0.0], [0, 1]), ('pair-Drag-Tap', [0.0, 0.0], [1, 0])]:
+        xs = sample_chart_attn(m, ck, bb, tt, st, 7, calib=None)
+        print('smoke short ok:', nm, np.round(xs, 2), flush=True)
+        assert len(xs) == len(bb) and np.isfinite(xs).all() and np.abs(xs).max() <= 8.01
 
 
 def _cmd_train(args):
@@ -730,7 +797,8 @@ def _cmd_train(args):
                eval_every=args.eval_every, log_every=args.log_every, threads=args.threads, resume=args.resume, grad_ckpt=args.grad_ckpt, mirror=args.mirror,
                pen_lambda=args.pen_lambda, pen_sb=args.pen_sb, pen_hold=args.pen_hold, pen_tick=args.pen_tick, pos_w=args.pos_w,
                col_lambda=args.col_lambda, type_aware=args.type_aware, use_sec=args.use_sec, shape_w=args.shape_w,
-               bnd_w=args.bnd_w, bnd=args.bnd, pen_warmup=args.pen_warmup, feat_ver=args.feat_ver)
+               bnd_w=args.bnd_w, bnd=args.bnd, pen_warmup=args.pen_warmup, feat_ver=args.feat_ver,
+               short_w=args.short_w, short_B=args.short_B)
 
 
 def _cmd_sample(args):
@@ -739,8 +807,12 @@ def _cmd_sample(args):
     c = [c for c in charts if c['file'].startswith(args.song) and c['diff'] == (args.diff or 'IN')][0]
     charts_all = charts
     st = ck['style_table'][0][2] if len(ck.get('style_table', [])) else np.zeros(6)
+    feat_ver = int(getattr(m, 'feat_ver', FEAT_V3))
     if args.style_from_song:
-        st = song_traits(c['x'], c['b'], c['t']).tolist()
+        if feat_ver == FEAT_V3:
+            st = song_traits(c['x'], c['b'], c['t']).tolist()
+        else:
+            print('v4 特征不含曲风统计, 忽略 --style_from_song (防止目标谱泄漏)', flush=True)
     calib = acc.load_calib(args.calib) if args.calib else None
     x = sample_chart_attn(m, ck, c['b'], c['t'], st, args.seed, calib=calib, sb_min=args.sb_min, tail=c.get('tail'))
     import pandas as pd
@@ -768,6 +840,7 @@ if __name__ == '__main__':
     s2.add_argument('--pos_w', type=float, default=1.0); s2.add_argument('--col_lambda', type=float, default=5.0)
     s2.add_argument('--shape_w', type=float, default=0.5); s2.add_argument('--pen_warmup', type=int, default=0)
     s2.add_argument('--bnd_w', type=float, default=2.0); s2.add_argument('--bnd', type=float, default=6.5)
+    s2.add_argument('--short_w', type=float, default=0.05); s2.add_argument('--short_B', type=int, default=8)
     s2.add_argument('--feat_ver', type=int, default=FEAT_VER)
     s2.add_argument('--no_type_aware', action='store_false', dest='type_aware', default=True)
     s2.add_argument('--no_sec', action='store_false', dest='use_sec', default=True)
