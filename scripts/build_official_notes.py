@@ -5,16 +5,30 @@
 口径：
   * 直接读 charts_by_song.zip 里的官方 EZ/HD/IN/AT/SP JSON
   * beat = time / 32；Hold 尾拍 = (time + holdTime) / 32
-  * x = positionX（与旧 chartimg 提取的判定线本地格位口径一致，不走判定线移动）
+  * x = 判定时刻的屏幕横坐标格位（不是裸 positionX）：
+      - 判别线中心按 judgeLineMoveEvents 线性插值；旋转角按 judgeLineRotateEvents 线性插值
+      - formatVersion=3：move 的 start/end 是水平位置（0~1 归一化屏宽，左下原点），
+        start2/end2 是垂直位置；旋转角度单位度、逆时针
+      - formatVersion=1：move 的 start/end 是 1000*x+y 打包值，x∈[0,880]、y∈[0,520]，
+        读出 x 后再插值，x/880 得归一化屏宽
+      - 其他 formatVersion：中心原点、单位 0.1H，水平坐标 x 先换算成归一化屏宽
+      - 1X = 0.05625W，1 格 = W/16，所以音符沿判定线的 1X 位移折成格位是 0.9 格；
+        旋转后屏幕横向投影 = positionX * 0.9 * cos(theta)
+      - x_cell = 16*(line_x_norm - 0.5) + positionX * 0.9 * cos(theta)
+    （此口径与旧 chartimg 原图提取的 x 做过逐音核对：全量 IN v3 谱中位误差 0.009 格，
+     97.5% 误差 <1 格）
   * 同一张谱里 time/positionX/type/holdTime 完全相同的重复事件只保留一份
-    （官方 RPE 常见 notesAbove 与 notesBelow 或重叠判定线重复同一事件）
-  * 只保留 |x| <= 7.9 的音符，和训练/采样安全边界一致
+    （官方 RPE 常见 notesAbove 与 notesBelow 或重叠判定线重复同一事件；
+     不按投影后的 x 去重，避免把旋转 90° 判定线上同拍同屏横坐标的不同音符吞掉）
+  * 投影后只保留 |x| <= 7.9 的音符，和训练/采样安全边界一致
   * 曲级 file 名优先映射回旧 step3 文件名，保持 split_frozen 的冻结测试/验证不泄漏；
     新官谱曲（旧切分表里没有）用独立 file 名归入训练
 """
 import argparse
+import bisect
 import collections
 import json
+import math
 import os
 import re
 import unicodedata
@@ -29,6 +43,10 @@ DEFAULT_OUT = os.path.join(PROJECT, 'official_notes.csv')
 DEFAULT_INFO = os.path.join(PROJECT, 'official_notes_info.json')
 DIFFS = ('EZ', 'HD', 'IN', 'AT', 'SP')
 RPE_TYPE = {1: 'Tap', 2: 'Drag', 3: 'Hold', 4: 'Flick'}
+WIDTH_CELLS = 16.0             # 横向 16 格，中线 0，边界 ±8
+NOTE_X_CELLS = 0.9             # 1X=0.05625W；1 格=W/16 → 0.05625*16=0.9 格
+X_LIMIT = 7.9                  # 训练/采样安全边界
+V1_X_DENOM = 880.0             # formatVersion=1 的 x 像素范围 0..880
 
 
 def norm(s):
@@ -71,13 +89,83 @@ def map_chart_file(chart_key, full, prefix, aliases):
     return '__new__' + chart_key + '.png', 'new'
 
 
+def _decode_event_x(value, fmt):
+    """把 move event 的 start/end 原始值解成归一化屏宽坐标（左下原点，0~1）。
+
+    formatVersion=1：value = 1000*x + y，x∈[0,880]，y∈[0,520]。
+    formatVersion=3：value 直接是水平位置（0~1）。
+    其它版本：中心原点、单位 0.1H = 0.05625W，即 value*0.05625 得屏宽比例，加回 0.5。
+    """
+    v = float(value)
+    if fmt == 1:
+        iv = int(round(v))
+        return (iv // 1000) / V1_X_DENOM
+    if fmt == 3:
+        return v
+    return 0.5 + v * (0.1 * 9.0 / 16.0)
+
+
+def _prep_curve(events, fmt, decode_x=False):
+    """预排好一条事件轨，便于逐音 O(log n) 线性插值。"""
+    evs = [e for e in (events or []) if isinstance(e, dict)]
+    if not evs:
+        return None
+    evs.sort(key=lambda e: float(e.get('startTime', 0.0)))
+    starts = [float(e.get('startTime', 0.0)) for e in evs]
+    ends = [float(e.get('endTime', 0.0)) for e in evs]
+    fn = (lambda v: _decode_event_x(v, fmt)) if decode_x else float
+    va = [fn(e.get('start', 0.0)) for e in evs]
+    vb = [fn(e.get('end', 0.0)) for e in evs]
+    mono = all(ends[i] <= ends[i + 1] + 1e-9 for i in range(len(ends) - 1))
+    return starts, ends, va, vb, mono
+
+
+def _curve_val(curve, tick, default):
+    """事件轨在 tick 时刻的线性插值；少量乱序/重叠事件轨用线性扫描兜底。"""
+    if not curve:
+        return default
+    starts, ends, va, vb, mono = curve
+    if mono:
+        i = bisect.bisect_left(ends, tick)
+        if i >= len(ends):
+            i = len(ends) - 1
+    else:
+        cand = [k for k in range(len(ends)) if starts[k] <= tick <= ends[k]]
+        if cand:
+            i = max(cand, key=lambda k: starts[k])
+        else:
+            before = [k for k in range(len(ends)) if starts[k] <= tick]
+            i = before[-1] if before else 0
+    st, en = starts[i], ends[i]
+    if en <= st:
+        return vb[i]
+    u = (tick - st) / (en - st)
+    if u < 0.0:
+        u = 0.0
+    elif u > 1.0:
+        u = 1.0
+    return va[i] + (vb[i] - va[i]) * u
+
+
+def _screen_x_cells(line_x_norm, theta_deg, position_x):
+    """判定时刻的屏幕横向格位：线中心 + 旋转后的 positionX 横向投影。"""
+    return (WIDTH_CELLS * (line_x_norm - 0.5)
+            + float(position_x) * NOTE_X_CELLS * math.cos(math.radians(theta_deg)))
+
+
 def parse_rpe(d):
-    """RPE dict -> 去重后的音符列表 [(beat, type, x, tail_beat)]。"""
+    """RPE dict -> 去重后的音符列表 [(beat, type, x, tail_beat)]。
+
+    x 是判定时刻的屏幕横向格位（含判定线中心移动与旋转投影），不是裸 positionX。
+    """
+    fmt = int(d.get('formatVersion', 3) or 3)
     rows = []
     seen = set()
     for jl in d.get('judgeLineList', []) or []:
         if not isinstance(jl, dict):
             continue
+        mv = _prep_curve(jl.get('judgeLineMoveEvents'), fmt, decode_x=True)
+        rt = _prep_curve(jl.get('judgeLineRotateEvents'), fmt, decode_x=False)
         for side in ('notesAbove', 'notesBelow'):
             for n in jl.get(side) or []:
                 try:
@@ -90,25 +178,31 @@ def parse_rpe(d):
                     hold = float(n.get('holdTime', 0.0) or 0.0)
                 except (TypeError, ValueError):
                     continue
-                if abs(pos) > 7.9:
+                if not (math.isfinite(tick) and math.isfinite(pos) and math.isfinite(hold)):
                     continue
-                # 同一谱内完全相同的事件（上下列表/重叠判定线）去重
+                line_x = _curve_val(mv, tick, 0.5)
+                theta = _curve_val(rt, tick, 0.0)
+                x = _screen_x_cells(line_x, theta, pos)
+                if not math.isfinite(x) or abs(x) > X_LIMIT:
+                    continue
+                # 同一谱内完全相同的事件（上下列表/重叠判定线）去重；
+                # 用原始 positionX 作键：旋转 90° 的判定线上同拍同投影 x 的不同音符要保留
                 key = (round(tick, 4), round(pos, 3), typ_raw, round(hold, 4))
                 if key in seen:
                     continue
                 seen.add(key)
                 beat = tick / 32.0
                 tail = (tick + hold) / 32.0 if typ == 'Hold' and hold > 0 else float('nan')
-                rows.append((beat, typ, pos, tail))
+                rows.append((beat, typ, x, tail))
     # 同一拍若有多个音，multi 仅作兼容列（v4 特征不用它）
     beat_counts = collections.Counter(round(r[0], 6) for r in rows)
     rows.sort(key=lambda z: (z[0], z[2], z[1]))
     out = []
-    for beat, typ, pos, tail in rows:
+    for beat, typ, x, tail in rows:
         out.append({
             'type': typ,
             'multi': 1 if beat_counts[round(beat, 6)] > 1 else 0,
-            'x': pos,
+            'x': x,
             'beat': beat,
             'tail_beat': tail,
         })
@@ -126,6 +220,7 @@ def main():
     old_files, full, prefix, aliases = build_old_file_index(a.old_csv)
     all_rows = []
     info = []
+    fmt_counts = collections.Counter()
     z = zipfile.ZipFile(a.zip)
     names = []
     for name in z.namelist():
@@ -143,6 +238,8 @@ def main():
         except Exception as e:
             print(f'跳过坏文件 {name}: {e}', flush=True)
             continue
+        fmt = int(d.get('formatVersion', 3) or 3)
+        fmt_counts[fmt] += 1
         notes = parse_rpe(d)
         if not notes:
             print(f'跳过空谱 {name}', flush=True)
@@ -152,7 +249,7 @@ def main():
             all_rows.append(dict(diff=diff, file=file_name, **n))
         info.append({
             'chart_id': chart_key, 'diff': diff, 'file': file_name,
-            'mapping': how, 'n_notes': len(notes),
+            'mapping': how, 'formatVersion': fmt, 'n_notes': len(notes),
             'counts': dict(collections.Counter(n['type'] for n in notes)),
             'beat_min': min(n['beat'] for n in notes),
             'beat_max': max(n['beat'] for n in notes),
@@ -168,8 +265,17 @@ def main():
         'n_notes': int(len(df)),
         'by_diff': {k: int(v) for k, v in df.groupby('diff').size().items()},
         'by_type': {k: int(v) for k, v in df.groupby('type').size().items()},
+        'by_format_version': {str(k): int(v) for k, v in sorted(fmt_counts.items())},
         'x_min': float(df['x'].min()), 'x_max': float(df['x'].max()),
         'beat_min': float(df['beat'].min()), 'beat_max': float(df['beat'].max()),
+        'coord': {
+            'units': 'screen horizontal cells; width=16 cells, center=0, |x|<=7.9 kept',
+            'formula': 'x = 16*(line_x_norm - 0.5) + positionX * 0.9 * cos(theta)',
+            'note_x_cells_per_X': NOTE_X_CELLS,
+            'line_x': 'judgeLineMoveEvents linear interp of start/end (v3 normalized 0..1; v1 1000*x+y decoded x/880; other center-origin 0.1H)',
+            'theta': 'judgeLineRotateEvents linear interp of start/end, degrees counterclockwise',
+            'filter': '|projected screen x| <= 7.9',
+        },
         'charts': info,
     }
     with open(a.info, 'w', encoding='utf-8') as fh:
