@@ -566,7 +566,12 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
     z = np.load(os.path.join(dc.W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
     ztab = z['style_table'].tolist() if 'style_table' in z.files else None
     charts = dc.load_charts(os.path.join(dc.W, DATA_CSV))
-    for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
+    for c in charts:
+        # 统一按 (beat, x) 排序时 tail 必须跟着一起重排，否则 Hold 尾拍会和音符错位
+        o = np.lexsort((np.asarray(c['x'], float), np.asarray(c['b'], float)))
+        c['x'] = np.asarray(c['x'], float)[o]; c['b'] = np.asarray(c['b'], float)[o]
+        c['t'] = np.asarray(c['t'], int)[o]
+        if c.get('tail') is not None: c['tail'] = np.asarray(c['tail'], float)[o]
     trc, va, te = ac.split3([c['file'] for c in charts])
     t0 = time.time()
     feat_ver = int(feat_ver)
@@ -584,9 +589,12 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
             it['P'] = _token_positions(c['x'], ac.rhythm_refs(c['b'], c['t'], ac.N_REF)).astype(np.float16)
             it['xg'] = np.asarray(c['x'], np.float32)
         tr.append(it)
-        if mirror:      # 左右镜像增强: x→-x, 同拍内重排; 曲风不变, 特征/标签重算 (v5d 靠的就是它)
-            cm = dict(x=-np.asarray(c['x'], float), b=c['b'], t=c['t'], tail=c.get('tail'))
-            mi = dict(file=c['file'] + '#M', diff=c['diff'], t=tc, **song_features(cm, mu, sd, use_sec=use_sec, feat_ver=feat_ver))
+        if mirror:      # 左右镜像增强: x→-x, 再按 (beat,x) 重排同拍内顺序; 特征/标签/F/P 全部按重排后的 cm 重算
+            xm = -np.asarray(c['x'], float); bm = np.asarray(c['b'], float); tm = np.asarray(c['t'], int)
+            mo = np.lexsort((xm, bm))
+            cm = dict(x=xm[mo], b=bm[mo], t=tm[mo])
+            if c.get('tail') is not None: cm['tail'] = np.asarray(c['tail'], float)[mo]
+            mi = dict(file=c['file'] + '#M', diff=c['diff'], t=np.asarray(cm['t'], np.int64), **song_features(cm, mu, sd, use_sec=use_sec, feat_ver=feat_ver))
             if pen_lambda > 0:
                 mi['F'] = overlap_forbidden(cm['x'], cm['b'], cm['t'], cm.get('tail'), sb_min=pen_sb, hold_clear=pen_hold, tick_tol=pen_tick)
             if needP:
@@ -619,6 +627,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
         model.load_state_dict(ck0['state']); ema.load_state_dict(ck0['ema']); start_step = int(ck0.get('step', 0)); best = (float('inf'), start_step)
         for _ in range(start_step): sched.step()
         print(f'续跑: 从 {resume} 载入 step {start_step} 继续到 {steps}', flush=True)
+    ev = None
     for step in range(start_step + 1, steps + 1):
         ss = [tr[int(np.random.randint(len(tr)))] for _ in range(B)]
         ob = _pad_batch(ss); f, pt, y, msk, ts = ob[:5]; j = 5
@@ -669,7 +678,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
                 prev = torch.cat([torch.zeros_like(tg[:, :1]), tg[:, :-1]], 1)
                 vp = msk & torch.cat([torch.zeros_like(msk[:, :1]), msk[:, :-1]], 1)
                 # 用户口径 (2026-12-27): 纵连丑, 该罚 — 真谱同列也照罚, 不再给 gold_same 开豁免
-                S = (torch.abs(Pz - prev[..., None]) < 0.02) & (vm > 0) & vp[..., None]
+                S = (torch.abs(Pz - prev[..., None]) < 0.02) & (vm > 0) & vp[..., None] & msk[..., None]
                 use_sc = S.any(-1)
                 if use_sc.any():
                     msc = (p * S.float()).sum(-1)
@@ -699,6 +708,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
                 best = (ev['ce'], step); save_attn(out, model, ema, step, ev, mu, sd, style_table=ztab)
                 print(f'     saved {out} (best CE {best[0]:.3f})', flush=True)
     if save_last:
+        if ev is None: ev = _eval_attn(ema, va)   # resume 的 step 已经等于 steps 时循环不跑，补一次验证
         save_attn(out + '.last.pt', model, ema, steps, ev, mu, sd, style_table=ztab)
     print(f'最佳验证 CE {best[0]:.3f} @ {best[1]} → {out}; 用时 {time.time()-t0:.0f}s', flush=True)
     return out
@@ -781,16 +791,19 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
         for j in range(C):
             k = s0 - C + j
             if k >= 0: ctx_x[j] = out[k]; ctx_ok[j] = True
-        logits[ac.CTX0:ac.CTX0 + C][~ctx_ok] = -1e9
-        if ii < ac.N_LAG: logits[ac.LAG0 + ii: ac.LAG0 + ac.N_LAG] = -1e9
-        if ii == 0: logits[ac.REL0:ac.NEW0] = -1e9          # 训练块首从不给 REL 标签
-        logits[ac.REF0: ac.REF0 + N_REF * ac.N_OFF][np.repeat(~ref_ok, ac.N_OFF)] = -1e9
+        allowed = np.ones(len(logits), bool)
+        allowed[ac.CTX0:ac.CTX0 + C] = ctx_ok
+        if ii < ac.N_LAG: allowed[ac.LAG0 + ii: ac.LAG0 + ac.N_LAG] = False
+        if ii == 0: allowed[ac.REL0:ac.NEW0] = False        # 训练块首从不给 REL 标签
+        allowed[ac.REF0: ac.REF0 + N_REF * ac.N_OFF] = np.repeat(ref_ok, ac.N_OFF)
+        logits[~allowed] = -1e9
         p = np.exp(logits - logits.max())
         lag_pos = np.array([out[i - k] if i - k >= 0 else 0.0 for k in range(1, ac.N_LAG + 1)])
         refpos = np.concatenate([ref_x[j] + (np.arange(ac.N_OFF) - 8) * ac.NEW_W for j in range(N_REF)])
         relpos = (out[i - 1] if i > 0 else 0.0) + np.array([ac.rel_decode(k) for k in range(ac.N_REL)]) * ac.NEW_W
         xt = np.concatenate([ctx_x, lag_pos, refpos, relpos, ac.new_x(np.arange(ac.N_NEW))])
-        p[np.abs(xt) > 7.9] = 0.0
+        base_allowed = allowed & (np.abs(xt) <= 7.9)
+        p[~base_allowed] = 0.0
         if i >= 1 or ctx_ok[-1]:
             if calib is not None:
                 prev = out[i - 1] if i >= 1 else ctx_x[-1]
@@ -807,9 +820,11 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
                     if q.sum() > 0: p = q      # 全被挡光就退回(理论上碰不到)
         ps = p.sum()
         if ps <= 0:
-            # 保底只在界内合法 token 里均匀抽, 不把越界/被掩码的 token 放回来
-            p = (np.abs(xt) <= 7.9).astype(float)
+            # 保底只在界内且结构合法的 token 里均匀抽, 不把越界/被掩码的 token 放回来
+            p = base_allowed.astype(float)
             ps = p.sum()
+            if ps <= 0:
+                p = (np.abs(xt) <= 7.9).astype(float); ps = p.sum()
         p = p / ps
         # 按解析出的 x 合并概率再抽样: 同一个 x 常被 LAG1/CTX/REF偏移0/NEW格/REL 多个 token 同时指到,
         # 直接按 token 抽会把同列重复计数 (96% 的步至少两个 token 指向 x[i-1]) → 竖条
@@ -840,7 +855,7 @@ def _cmd_smoke(args):
     m, ck = load_attn(out)
     charts = dc.load_charts(os.path.join(dc.W, DATA_CSV))
     c = [c for c in charts if c['file'].startswith('DerSchneid') and c['diff'] == 'IN'][0]
-    st = ck['style_table'][0][2] if len(ck.get('style_table', [])) else np.zeros(6)
+    st = song_traits(c['x'], c['b'], c['t']).tolist()
     x = sample_chart_attn(m, ck, c['b'], c['t'], st, 1, calib=None)
     print('smoke sample ok:', len(x), np.round(x[:6], 2), flush=True)
     for nm, bb, tt in [('single-Drag', [0.0], [1]), ('single-Tap', [0.0], [0]), ('single-Flick', [0.0], [3]),
@@ -865,13 +880,17 @@ def _cmd_sample(args):
     charts = dc.load_charts(os.path.join(dc.W, DATA_CSV))
     c = [c for c in charts if c['file'].startswith(args.song) and c['diff'] == (args.diff or 'IN')][0]
     charts_all = charts
-    st = ck['style_table'][0][2] if len(ck.get('style_table', [])) else np.zeros(6)
     feat_ver = int(getattr(m, 'feat_ver', FEAT_V3))
-    if args.style_from_song:
-        if feat_ver == FEAT_V3:
+    if feat_ver == FEAT_V3:
+        if args.style_from_song:
             st = song_traits(c['x'], c['b'], c['t']).tolist()
         else:
+            st = ck['style_table'][0][2] if len(ck.get('style_table', [])) else np.zeros(6)
+    else:
+        if args.style_from_song:
             print('v4 特征不含曲风统计, 忽略 --style_from_song (防止目标谱泄漏)', flush=True)
+        # v4 模型本身不读 style；style 只用于旧 calib 的风格桶，用目标谱风格而不是训练表第一首
+        st = song_traits(c['x'], c['b'], c['t']).tolist()
     calib = acc.load_calib(args.calib) if args.calib else None
     x = sample_chart_attn(m, ck, c['b'], c['t'], st, args.seed, calib=calib, sb_min=args.sb_min, tail=c.get('tail'))
     import pandas as pd
