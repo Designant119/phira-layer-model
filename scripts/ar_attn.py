@@ -6,18 +6,16 @@
   - 仍是同一个 176 词的位置写法 (token) 词表: 标签用 ar_core.encode_chunk 按 16 音一块编码 (与 v5 完全同口径);
   - 采样时的掩码/规则 (ctx/lag/ref 合法位, 边界 ±7.9, 同拍最小间距 sb_min, 校准表) 与 sample_chart_cal 一致。
 
-每个位置 i 的 v4 输入特征 (F_DIM=125, 另加 16 维“上一条 token 嵌入” + 64 维全曲 type 上下文; v3 旧权重仍按 feat_ver=3 兼容):
+每个位置 i 的 v4 输入特征 (F_DIM=85, 另加 16 维“上一条 token 嵌入” + 64 维全曲 type 上下文; v3 旧权重仍按 feat_ver=3 兼容):
   全曲type : 模型内双向 Transformer 编码完整 type 骨架 (每个音看全曲前后 type) = 64
   同拍关系: log1p(同拍总数-1), log1p(同拍内前面几个音), 不封顶            = 2
   连串长度: log1p(当前音起同 type 连续音数), 不封顶                        = 1
-  近8步走位: 过去最多 8 步 dx/8 (不含当前待预测步, 从旧到新)           = 8
-  过去8音  : type one-hot (从旧到新)                                    = 32
   乐段sec  : 过去 8/32 音统计 + type 占比/同类型同列率                   = 24
   hist     : 32 桶 (0.5 格一桶) 前 i 条位置直方图                       = 32
   refs     : 同节奏先例 4 条 位置/8 + 有效位                            = 8
   prev_x/8, prev_valid                                                   = 2
   step_in_chunk: (i % 16) one-hot                                        = 16
-→ 再拼接 16 维上一条 token 嵌入, 加当前 type 嵌入; Linear(205→d) → N 层因果 Transformer → 分 type 输出头 (176 词)
+→ 再拼接 16 维上一条 token 嵌入, 加当前 type 嵌入; Linear(165→d) → N 层因果 Transformer → 分 type 输出头 (176 词)
 v4 已不喂拍距、小节相位、固定 8 音未来窗和全曲真值曲风统计; 未来 type 由双向 type 编码器看全曲 (无定长截断),
 位置注意力仍严格因果, 只看已生成前文, 当前/未来位置绝不进输入.
 短歌演练样本 (`_build_short_pool`) 只从训练曲抽: 前后空 >=2 拍的孤立单音, 以及同拍 Tap+Drag 双音; 特征仍只用因果历史和给定 type,
@@ -48,15 +46,11 @@ FEAT_VER = 4                                                    # v4: 节奏只�
 FEAT_V3 = 3
 F_DIM_V3 = BASE_F_DIM + SEC_DIM                                 # 216 (v3 权重兼容)
 # v4 特征块: 不喂拍距/小节相位/全曲真值曲风; 完整 type 骨架交给模型内双向 Transformer,
-# 另配同拍关系 2 维 + 近 8 步走位 8 维 + 过去 8 音 type 32 维, 重心放在位置历史/乐段/type 连续性.
+# 不再放“最近 8 步走位/过去 8 音 type”这种定长局部补丁; 完整过去位置由因果注意力和全曲直方图承载.
 TYPE_CTX_DIM = 64                                               # 全曲 type 编码器输出维度 (双向 Transformer / GRU)
 SAME_DIM = 2                                                    # 同拍关系: log1p(同拍总数-1), log1p(同拍内前面几个音)
 RUN_DIM = 1                                                     # log1p(当前音起同 type 连续音数), 不封顶
-TRAJ_N = 8                                                      # 最近 8 步相对走位 dx/8
-TRAJ_DIM = TRAJ_N                                               # 8
-PAST_N = 8                                                      # 过去 8 个音的 type one-hot
-PAST_TYPE_DIM = PAST_N * 4                                      # 32
-F_DIM = SAME_DIM + RUN_DIM + TRAJ_DIM + PAST_TYPE_DIM + SEC_DIM + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 125 (v4; 另由模型内 type 编码器加 TYPE_CTX_DIM 维全曲 type 上下文)
+F_DIM = SAME_DIM + RUN_DIM + SEC_DIM + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 85 (v4; 另由模型内 type 编码器加 TYPE_CTX_DIM 维全曲 type 上下文)
 
 
 # ------------------------------------------------------------------ 局部乐段上下文
@@ -138,26 +132,6 @@ def type_run_ahead_v4(t):
     return A
 
 
-def recent_traj_v4(x):
-    """过去至多 8 步的相对走位 dx/8 [n,8], 从旧到新排; 只含已确定的历史 (不含当前待预测那一步)."""
-    x = np.asarray(x, float); n = len(x); T = np.zeros((n, TRAJ_N), np.float32)
-    if n > 2:
-        dx = (np.diff(x) / 8.0).astype(np.float32)
-        for i in range(2, n):
-            m = min(TRAJ_N, i - 1); T[i, TRAJ_N - m:] = dx[i - 1 - m:i - 1]
-    return T
-
-
-def past_types_v4(t):
-    """过去至多 8 个音的 type one-hot [n,32], 从旧到新排; 空位补 0."""
-    t = np.asarray(t, int); n = len(t); P = np.zeros((n, PAST_N, 4), np.float32)
-    for i in range(1, n):
-        m = min(PAST_N, i); seg = t[i - m:i]
-        rows = np.arange(PAST_N - m, PAST_N)
-        P[i, rows, seg] = 1.0
-    return P.reshape(n, PAST_TYPE_DIM).astype(np.float32)
-
-
 def _token_labels(x, b, t, refs):
     n = len(x); L = ac.L; C = ac.C; N_REF = ac.N_REF
     y = np.full(n, -1, np.int64)
@@ -207,17 +181,15 @@ def _song_features_v3(c, mu, sd, use_sec=True):
 
 
 def _song_features_v4(c, mu, sd):
-    """v4 特征 (125 维): 无固定未来窗, 不喂拍距/相位/全曲真值曲风统计; 全曲前后 type 由模型内双向 Transformer 编码 (64维).
-    重心给近 8 步走位/过去 8 音 type/乐段状态/history.
-    顺序: 同拍关系2 + 连串1 + 近8步dx8 + 过去8音type32 + 乐段sec24 + 直方图32 + 同节奏先例8 + 上一条2 + 块进度16.
+    """v4 特征 (85 维): 无固定未来窗、无定长局部走位/过去type补丁, 不喂拍距/相位/全曲真值曲风统计;
+    全曲前后 type 由模型内双向 Transformer 编码 (64维); 完整过去位置由因果注意力和全曲直方图承载.
+    顺序: 同拍关系2 + 连串1 + 乐段sec24 + 直方图32 + 同节奏先例8 + 上一条2 + 块进度16.
     mu/sd 仅为兼容旧调用保留; v4 不再使用任何全曲 x 摘要 (避免训练偷看答案, 也让采样与训练同分布).
     """
     x = np.asarray(c['x'], np.float64); b = np.asarray(c['b'], np.float64); t = np.asarray(c['t'], np.int64)
     n = len(x); L = ac.L; C = ac.C; NB = ac.NB; N_REF = ac.N_REF
     SB = same_beat_v4(b)
     RA = type_run_ahead_v4(t)
-    TR = recent_traj_v4(x)
-    PT = past_types_v4(t)
     SEC = sec_features(x, b, t)
     binit = np.clip(((x + 8.0) // 0.5).astype(int), 0, NB - 1)
     oh = np.zeros((n, NB), np.float32); oh[np.arange(n), binit] = 1.0
@@ -232,7 +204,7 @@ def _song_features_v4(c, mu, sd):
     px = np.zeros((n, 1), np.float32); px[1:, 0] = (x[:-1] / 8.0).astype(np.float32)
     pv = np.zeros((n, 1), np.float32); pv[1:, 0] = 1.0
     SO = np.eye(L, dtype=np.float32)[np.arange(n) % L]
-    feats = np.concatenate([SB, RA, TR, PT, SEC, H, rx, rk, px, pv, SO], 1).astype(np.float32)
+    feats = np.concatenate([SB, RA, SEC, H, rx, rk, px, pv, SO], 1).astype(np.float32)
     assert feats.shape[1] == F_DIM, feats.shape
     return dict(feats=feats, y=_token_labels(x, b, t, refs))
 
@@ -788,17 +760,8 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
         px = out[i - 1] / 8.0 if i > 0 else 0.0
         pv = 1.0 if i > 0 else 0.0
         if feat_ver == FEAT_VER:
-            # 与 _song_features_v4 同顺序 (125): 同拍关系2+连串1+近8步走位8+过去8音type32+乐段24+直方图32+先例8+上一条2+块进度16; 全曲 type 由模型内双向编码器另给
-            TR = np.zeros(TRAJ_N, np.float32)
-            m = min(TRAJ_N, i - 1)
-            for jj in range(m):
-                p = i - 1 - m + jj
-                TR[TRAJ_N - m + jj] = (out[p + 1] - out[p]) / 8.0
-            PT = np.zeros((PAST_N, 4), np.float32)
-            m = min(PAST_N, i)
-            for jj in range(m):
-                PT[PAST_N - m + jj, t[i - m + jj]] = 1.0
-            f = np.concatenate([SB[i], RA[i], TR, PT.ravel(), sec_vec_at(out, t, i), hist,
+            # 与 _song_features_v4 同顺序 (85): 同拍关系2+连串1+乐段24+直方图32+先例8+上一条2+块进度16; 全曲 type 由模型内双向编码器另给
+            f = np.concatenate([SB[i], RA[i], sec_vec_at(out, t, i), hist,
                                 ref_x / 8.0, ref_ok.astype(np.float32), [px, pv], stepoh[ii]]).astype(np.float32)
         else:
             parts = [RW[i], z, hist, ref_x / 8.0, ref_ok.astype(np.float32), [px, pv], stepoh[ii]]
