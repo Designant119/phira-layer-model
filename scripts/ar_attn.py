@@ -52,6 +52,7 @@ TYPE_CTX_DIM = 64                                               # 全曲 type �
 SAME_DIM = 2                                                    # 同拍关系: log1p(同拍总数-1), log1p(同拍内前面几个音)
 RUN_DIM = 1                                                     # log1p(当前音起同 type 连续音数), 不封顶
 F_DIM = SAME_DIM + RUN_DIM + SEC_DIM + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 85 (v4; 另由模型内 type 编码器加 TYPE_CTX_DIM 维全曲 type 上下文)
+HOLD_CLEAR = 2.5                                                # 长条身体禁落半宽(格): 按实际渲染宽度, 长条半宽~1.1 + note半宽~1.1 + 余量0.3 = 2.5
 
 
 # ------------------------------------------------------------------ 局部乐段上下文
@@ -447,10 +448,10 @@ def _encode_tok_block(i, xi, x, refs):
     return ac.NEW0 + ac.new_cell(xi)
 
 
-def overlap_forbidden(x, b, t, tail=None, sb_min=3.0, hold_clear=1.5, tick_tol=0.02):
+def overlap_forbidden(x, b, t, tail=None, sb_min=3.0, hold_clear=HOLD_CLEAR, tick_tol=0.02):
     """每步的「重合禁带」token 掩码 [n,V] bool (teacher forcing, 只写真谱本身没犯规的步会用):
        1) 同拍 (<= tick_tol 拍) 已有音 < sb_min 格
-       2) 还立着的 Hold 身体 ±hold_clear 格内任何类型都不许落 (Drag 也一样挡, 不许穿长条)
+       2) 还立着的 Hold 身体 ±hold_clear 格内任何类型都不许落 (Drag 也一样挡; 按渲染宽度算, 不只算中心点)
     """
     x = np.asarray(x, float); b = np.asarray(b, float); t = np.asarray(t, int); n = len(x)
     refs = ac.rhythm_refs(b, t, ac.N_REF)
@@ -521,7 +522,7 @@ def _make_short_item(name, diff, x, b, t, tail, mu, sd, feat_ver, pen_lambda, ne
     return it
 
 
-def _build_short_pool(charts, mu, sd, feat_ver=FEAT_VER, pen_lambda=5.0, pen_sb=3.0, pen_hold=1.5, pen_tick=0.02, needP=True,
+def _build_short_pool(charts, mu, sd, feat_ver=FEAT_VER, pen_lambda=5.0, pen_sb=3.0, pen_hold=HOLD_CLEAR, pen_tick=0.02, needP=True,
                       tick_tol=0.02):
     """从给定训练曲抽短歌演练样本 (v4 only):
        - 孤立单音: 同拍只有它, 且到前后最近其它音的拍距 >= 2.0; 四类都收, 保留原 x 当标签
@@ -563,7 +564,7 @@ def _build_short_pool(charts, mu, sd, feat_ver=FEAT_VER, pen_lambda=5.0, pen_sb=
 
 def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=256, heads=4, layers=4,
                seed=0, out=None, eval_every=500, log_every=25, threads=2, max_song=None, save_last=True, resume=None, grad_ckpt=False, mirror=False,
-               pen_lambda=5.0, pen_sb=3.0, pen_hold=1.5, pen_tick=0.02, pos_w=1.0, col_lambda=5.0,
+               pen_lambda=5.0, pen_sb=3.0, pen_hold=HOLD_CLEAR, pen_tick=0.02, pos_w=1.0, col_lambda=5.0,
                type_aware=True, use_sec=True, shape_w=0.5, bnd_w=2.0, bnd=6.5, pen_warmup=0, feat_ver=FEAT_VER,
                short_w=0.1, short_B=32, type_enc='transformer'):
     torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
@@ -615,7 +616,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
           f'type分头={"开" if type_aware else "关"}, 局部乐段上下文={"开" if use_sec else "关"}; '
           + (f'全曲type={"双向Transformer" if type_enc == "transformer" else "双向GRU"}({TYPE_CTX_DIM}维)+同拍关系(2维, 不封顶)+同type连串长度(不封顶, 无固定窗口, 不看拍距/相位/全曲真值曲风); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
           + f'短歌演练: 孤立单音{[int(v) for v in short_cnt["single"]]} (Tap/Drag/Hold/Flick) + 同拍Tap+Drag双音{short_cnt["pair"]} 条, short_w={short_w}, short_B={short_B}; '
-          + f'重合罚 λ={pen_lambda} (同拍<{pen_sb}格, Hold±{pen_hold}格, 含Drag全类型禁穿); 位置重心罚 w={pos_w} (E[x] 对真 x 均方/64); '
+          + f'重合罚 λ={pen_lambda} (同拍<{pen_sb}格, Hold±{pen_hold}格按渲染宽度含全部类型禁穿); 位置重心罚 w={pos_w} (E[x] 对真 x 均方/64); '
           f'竖条罚 λ={col_lambda} (同列照抄上一列就罚, 真谱纵连也照罚); 块形罚 w={shape_w} (4音块相对走位); '
           f'边界罚 w={bnd_w} (安全线 ±{bnd:g} 格, 超出按超量平方+界外概率罚); 建特征 {time.time()-t0:.0f}s', flush=True)
     model = AttnChartModel(fdim, d, heads, layers, dropout, type_aware=type_aware, feat_ver=feat_ver, type_enc=type_enc).to(DEV)
@@ -733,12 +734,12 @@ def _resolve(i, tok, out, ctx_x, ref_x):
 
 
 def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min=3.0, same_beat_mask=True,
-                      tail=None, hold_clear=1.5, tick_tol=0.02):
+                      tail=None, hold_clear=HOLD_CLEAR, tick_tol=0.02):
     """全曲逐音采样。b/t: 节奏骨架(type/拍点); style: 仅旧 v3 特征和 calib 风格桶使用, v4 不再喂全曲曲风统计; calib: acc.Calib 或 None。返回位置 x [n]。
 
     tail: 每条 Hold 的尾拍(非 Hold 给 nan)。给了就多两道硬掩码:
       - 同拍判定用 tick_tol 容差 (真谱多押常有 1/192 拍的微差, 卡 1e-9 会漏掉)
-      - 还在立着的 Hold: 身体期间 ±hold_clear 格内禁落音, Drag 同样禁止穿 Hold
+      - 还在立着的 Hold: 身体期间 ±hold_clear 格内禁落音(按渲染宽度取 HOLD_CLEAR=2.5), Drag 同样禁止穿 Hold
     """
     b = np.asarray(b, float); t = np.asarray(t, int); n = len(b)
     tail = None if tail is None else np.asarray(tail, float)
@@ -874,6 +875,15 @@ def _cmd_smoke(args):
     st = song_traits(c['x'], c['b'], c['t']).tolist()
     x = sample_chart_attn(m, ck, c['b'], c['t'], st, 1, calib=None, tail=c.get('tail'))
     assert len(x) == len(c['b']) and np.isfinite(x).all() and np.abs(x).max() <= 8.01
+    # 断言: 采样结果里任何音符都不能落进还立着的 Hold 身体 ±HOLD_CLEAR 格内 (Drag 也一样)
+    act = []; body_bad = 0
+    for i in range(len(x)):
+        act = [h for h in act if c['b'][i] < h[0] - 1e-9]
+        if act and min(abs(x[i] - hx) for _, hx in act) < HOLD_CLEAR - 1e-6:
+            body_bad += 1
+        if c['t'][i] == 2 and np.isfinite(c['tail'][i]) and c['tail'][i] > c['b'][i]:
+            act.append((float(c['tail'][i]), float(x[i])))
+    assert body_bad == 0, f'sampled notes overlap active Hold body: {body_bad}'
     print('smoke sample ok:', len(x), np.round(x[:6], 2), flush=True)
     for nm, bb, tt in [('single-Drag', [0.0], [1]), ('single-Tap', [0.0], [0]), ('single-Flick', [0.0], [3]),
                        ('pair-Tap-Drag', [0.0, 0.0], [0, 1]), ('pair-Drag-Tap', [0.0, 0.0], [1, 0])]:
@@ -931,7 +941,7 @@ if __name__ == '__main__':
     s2.add_argument('--eval_every', type=int, default=500); s2.add_argument('--log_every', type=int, default=25)
     s2.add_argument('--threads', type=int, default=2); s2.add_argument('--resume', default=None); s2.add_argument('--grad_ckpt', action='store_true'); s2.add_argument('--mirror', action='store_true')
     s2.add_argument('--pen_lambda', type=float, default=5.0); s2.add_argument('--pen_sb', type=float, default=3.0)
-    s2.add_argument('--pen_hold', type=float, default=1.5); s2.add_argument('--pen_tick', type=float, default=0.02)
+    s2.add_argument('--pen_hold', type=float, default=HOLD_CLEAR); s2.add_argument('--pen_tick', type=float, default=0.02)
     s2.add_argument('--pos_w', type=float, default=1.0); s2.add_argument('--col_lambda', type=float, default=5.0)
     s2.add_argument('--shape_w', type=float, default=0.5); s2.add_argument('--pen_warmup', type=int, default=0)
     s2.add_argument('--bnd_w', type=float, default=2.0); s2.add_argument('--bnd', type=float, default=6.5)

@@ -28,7 +28,7 @@ def evaluate(ckpt, batch=2, limit=None):
                  **A.song_features(c, mu, sd, use_sec=use_sec, feat_ver=feat_ver))
         s['P'] = A._token_positions(c['x'], ac.rhythm_refs(c['b'], c['t'], ac.N_REF)).astype(np.float16)
         s['xg'] = np.asarray(c['x'], np.float32)
-        s['F'] = A.overlap_forbidden(c['x'], c['b'], c['t'], c.get('tail'), sb_min=3.0, hold_clear=1.5, tick_tol=0.02)
+        s['F'] = A.overlap_forbidden(c['x'], c['b'], c['t'], c.get('tail'), sb_min=3.0, hold_clear=A.HOLD_CLEAR, tick_tol=0.02)
         songs.append(s)
     stats = {}
     tot_n = 0; ce_sum = 0.0; top1 = 0.0
