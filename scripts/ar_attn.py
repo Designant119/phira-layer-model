@@ -53,6 +53,7 @@ SAME_DIM = 2                                                    # 同拍关系: 
 RUN_DIM = 1                                                     # log1p(当前音起同 type 连续音数), 不封顶
 F_DIM = SAME_DIM + RUN_DIM + SEC_DIM + ac.NB + 2 * ac.N_REF + 2 + ac.L  # 85 (v4; 另由模型内 type 编码器加 TYPE_CTX_DIM 维全曲 type 上下文)
 HOLD_CLEAR = 2.5                                                # 长条身体禁落半宽(格): 按实际渲染宽度, 长条半宽~1.1 + note半宽~1.1 + 余量0.3 = 2.5
+PAIR_STACK = 0.5                                                # 同拍 Tap+Drag 叠放对的允许偏离(格): 官方 498 对同 x, 74 对在 0~0.5 格内
 
 
 # ------------------------------------------------------------------ 局部乐段上下文
@@ -448,9 +449,17 @@ def _encode_tok_block(i, xi, x, refs):
     return ac.NEW0 + ac.new_cell(xi)
 
 
+def _is_tap_drag_pair(t, b, i, tick_tol=0.02):
+    """当前拍恰好是 1 Tap + 1 Drag 的叠放对? 这种 Drag 是配对的 note, 不是扫键, 允许和 Tap 同 x/贴很近."""
+    n = len(t); g0 = i; g1 = i
+    while g0 > 0 and abs(b[g0 - 1] - b[i]) <= tick_tol: g0 -= 1
+    while g1 + 1 < n and abs(b[g1 + 1] - b[i]) <= tick_tol: g1 += 1
+    return g1 - g0 + 1 == 2 and ((t[g0] == 0 and t[g1] == 1) or (t[g0] == 1 and t[g1] == 0))
+
+
 def overlap_forbidden(x, b, t, tail=None, sb_min=3.0, hold_clear=HOLD_CLEAR, tick_tol=0.02):
     """每步的「重合禁带」token 掩码 [n,V] bool (teacher forcing, 只写真谱本身没犯规的步会用):
-       1) 同拍 (<= tick_tol 拍) 已有音 < sb_min 格
+       1) 同拍 (<= tick_tol 拍) 已有音 < sb_min 格; 但同拍 Tap+Drag 叠放对允许贴到 <=PAIR_STACK 格
        2) 还立着的 Hold 身体 ±hold_clear 格内任何类型都不许落 (Drag 也一样挡; 按渲染宽度算, 不只算中心点)
     """
     x = np.asarray(x, float); b = np.asarray(b, float); t = np.asarray(t, int); n = len(x)
@@ -462,7 +471,12 @@ def overlap_forbidden(x, b, t, tail=None, sb_min=3.0, hold_clear=HOLD_CLEAR, tic
         while j >= 0 and b[i] - b[j] <= tick_tol: j -= 1
         if j < i - 1:
             S = x[j + 1:i]
-            F[i] |= (np.abs(P[i][None, :] - S[:, None]).min(0) < sb_min)
+            dist = np.abs(P[i][None, :] - S[:, None]).min(0)
+            if _is_tap_drag_pair(t, b, i, tick_tol):
+                # Tap+Drag 叠放对: 允许贴在一起(<=PAIR_STACK)或正常双押(>=sb_min), 只罚中间尴尬距离
+                F[i] |= (dist > PAIR_STACK) & (dist < sb_min)
+            else:
+                F[i] |= dist < sb_min
     if tail is not None:
         tail = np.asarray(tail, float); active = []
         for i in range(n):
@@ -820,7 +834,13 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
             if same_beat_mask and i >= 1 and abs(b[i] - b[i - 1]) <= tick_tol:
                 j = i - 1; same = []
                 while j >= 0 and abs(b[j] - b[i]) <= tick_tol: same.append(out[j]); j -= 1
-                if same: p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < sb_min] = 0.0
+                if same:
+                    dmin = np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0)
+                    if _is_tap_drag_pair(t, b, i, tick_tol):
+                        # 同拍 Tap+Drag 叠放对: 允许叠在同列/贴 0.5 格内, 也允许正常远隔双押; 禁中间距离
+                        p[(dmin > PAIR_STACK) & (dmin < sb_min)] = 0.0
+                    else:
+                        p[dmin < sb_min] = 0.0
             if active_holds:
                 active_holds[:] = [h for h in active_holds if b[i] < h[0] - 1e-9]
             if active_holds:   # 所有类型 (含 Drag) 都不许穿 Hold 身体; 只有真的无空位时才退到离长条最远的位置
