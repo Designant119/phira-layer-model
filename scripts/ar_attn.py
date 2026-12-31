@@ -450,7 +450,7 @@ def _encode_tok_block(i, xi, x, refs):
 def overlap_forbidden(x, b, t, tail=None, sb_min=3.0, hold_clear=1.5, tick_tol=0.02):
     """每步的「重合禁带」token 掩码 [n,V] bool (teacher forcing, 只写真谱本身没犯规的步会用):
        1) 同拍 (<= tick_tol 拍) 已有音 < sb_min 格
-       2) 还立着的 Hold 身体 ±hold_clear 格 (Drag t==1 不罚, 用户口径允许 Drag 穿 Hold)
+       2) 还立着的 Hold 身体 ±hold_clear 格内任何类型都不许落 (Drag 也一样挡, 不许穿长条)
     """
     x = np.asarray(x, float); b = np.asarray(b, float); t = np.asarray(t, int); n = len(x)
     refs = ac.rhythm_refs(b, t, ac.N_REF)
@@ -466,7 +466,7 @@ def overlap_forbidden(x, b, t, tail=None, sb_min=3.0, hold_clear=1.5, tick_tol=0
         tail = np.asarray(tail, float); active = []
         for i in range(n):
             active = [h for h in active if b[i] < h[0] - 1e-9]
-            if active and t[i] != 1:
+            if active:
                 hx = np.asarray([h[1] for h in active])
                 F[i] |= (np.abs(P[i][:, None] - hx[None, :]).min(1) < hold_clear)
             if t[i] == 2 and np.isfinite(tail[i]) and tail[i] > b[i]:
@@ -615,7 +615,7 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
           f'type分头={"开" if type_aware else "关"}, 局部乐段上下文={"开" if use_sec else "关"}; '
           + (f'全曲type={"双向Transformer" if type_enc == "transformer" else "双向GRU"}({TYPE_CTX_DIM}维)+同拍关系(2维, 不封顶)+同type连串长度(不封顶, 无固定窗口, 不看拍距/相位/全曲真值曲风); ' if feat_ver == FEAT_VER else '节奏=16音×8旧窗; ')
           + f'短歌演练: 孤立单音{[int(v) for v in short_cnt["single"]]} (Tap/Drag/Hold/Flick) + 同拍Tap+Drag双音{short_cnt["pair"]} 条, short_w={short_w}, short_B={short_B}; '
-          + f'重合罚 λ={pen_lambda} (同拍<{pen_sb}格, Hold±{pen_hold}格, Drag免罚); 位置重心罚 w={pos_w} (E[x] 对真 x 均方/64); '
+          + f'重合罚 λ={pen_lambda} (同拍<{pen_sb}格, Hold±{pen_hold}格, 含Drag全类型禁穿); 位置重心罚 w={pos_w} (E[x] 对真 x 均方/64); '
           f'竖条罚 λ={col_lambda} (同列照抄上一列就罚, 真谱纵连也照罚); 块形罚 w={shape_w} (4音块相对走位); '
           f'边界罚 w={bnd_w} (安全线 ±{bnd:g} 格, 超出按超量平方+界外概率罚); 建特征 {time.time()-t0:.0f}s', flush=True)
     model = AttnChartModel(fdim, d, heads, layers, dropout, type_aware=type_aware, feat_ver=feat_ver, type_enc=type_enc).to(DEV)
@@ -647,9 +647,12 @@ def train_attn(steps=30000, B=2, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.2, d=2
         bnd_pen = torch.zeros((), device=DEV)
         p = torch.softmax(lg, -1) if (Fp is not None or Pp is not None) else None
         if Fp is not None:
-            Ff = torch.from_numpy(Fp).to(DEV)
+            Ff = torch.from_numpy(Fp).to(DEV).clone()
+            # 真谱本身犯规的步 (官谱里少量 Drag 穿 Hold) 只把真谱那个 token 从禁带里拿掉,
+            # 其余重叠位置照样罚, 不再整步跳过; 采样侧再硬掩码, 生成绝不许穿
+            Ff.scatter_(2, y.clamp(min=0)[..., None], False)
             m = (p * Ff.float()).sum(-1)
-            use = Ff.any(-1) & msk & ~Ff.gather(2, y.clamp(min=0)[..., None])[..., 0]
+            use = Ff.any(-1) & msk
             if use.any(): pen = -torch.log1p(-m[use].clamp(max=1 - 1e-6)).mean()
         Pt = None
         if Pp is not None:
@@ -735,7 +738,7 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
 
     tail: 每条 Hold 的尾拍(非 Hold 给 nan)。给了就多两道硬掩码:
       - 同拍判定用 tick_tol 容差 (真谱多押常有 1/192 拍的微差, 卡 1e-9 会漏掉)
-      - 还在立着的 Hold: 身体期间 ±hold_clear 格内禁落音 (同列叠音就是这儿漏的); Drag 例外, 允许穿 Hold
+      - 还在立着的 Hold: 身体期间 ±hold_clear 格内禁落音, Drag 同样禁止穿 Hold
     """
     b = np.asarray(b, float); t = np.asarray(t, int); n = len(b)
     tail = None if tail is None else np.asarray(tail, float)
@@ -819,10 +822,18 @@ def sample_chart_attn(model, ck, b, t, style, seed, calib=None, temp=1.0, sb_min
                 if same: p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < sb_min] = 0.0
             if active_holds:
                 active_holds[:] = [h for h in active_holds if b[i] < h[0] - 1e-9]
-            if active_holds and t[i] != 1:   # Drag(t==1) 允许穿过 Hold 身体 (用户口径: 丑但没事); 其余类型照挡
+            if active_holds:   # 所有类型 (含 Drag) 都不许穿 Hold 身体; 只有真的无空位时才退到离长条最远的位置
                 hx = np.asarray([h[1] for h in active_holds])
-                q = p.copy(); q[np.abs(xt[:, None] - hx[None, :]).min(1) < hold_clear] = 0.0
-                if q.sum() > 0: p = q          # 全被挡光就退回(理论上碰不到)
+                dist = np.abs(xt[:, None] - hx[None, :]).min(1)
+                q = p.copy(); q[dist < hold_clear] = 0.0
+                if q.sum() > 0:
+                    p = q
+                else:
+                    q = base_allowed.astype(float); q[dist < hold_clear] = 0.0
+                    if q.sum() > 0: p = q
+                    else:
+                        md = float(dist[base_allowed].max()) if base_allowed.any() else 0.0
+                        p = (base_allowed & (dist >= md - 1e-9)).astype(float)
         ps = p.sum()
         if ps <= 0:
             # 保底只在界内且结构合法的 token 里均匀抽, 不把越界/被掩码的 token 放回来
