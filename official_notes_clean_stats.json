@@ -1,0 +1,123 @@
+{
+  "hold_clear_cells": 2.5,
+  "input": "/home/user/Doubao/chats/38453392661469954/robot_chartimg_work/official_notes_raw.csv",
+  "output": "/home/user/Doubao/chats/38453392661469954/robot_chartimg_work/official_notes.csv",
+  "rows_before": 629846,
+  "rows_after": 621607,
+  "rows_removed": 8239,
+  "removed_by_type": {
+    "Drag": 7015,
+    "Tap": 581,
+    "Hold": 405,
+    "Flick": 238
+  },
+  "removed_by_diff": {
+    "IN": 3707,
+    "AT": 2023,
+    "HD": 1712,
+    "EZ": 786,
+    "SP": 11
+  },
+  "charts_affected": 421,
+  "charts_total": 1064,
+  "songs_total": 342,
+  "by_split_before": {
+    "train": 429730,
+    "test": 120915,
+    "val": 79201
+  },
+  "removed_by_split": {
+    "train": 5104,
+    "test": 2083,
+    "val": 1052
+  },
+  "by_split_after": {
+    "train": 424626,
+    "test": 118832,
+    "val": 78149
+  },
+  "remaining_conflicts": 0,
+  "per_chart_removed_top20": [
+    [
+      "AT/DESTRUCTION321.Normal1zervsBrokenNerdz.png",
+      229
+    ],
+    [
+      "AT/祈-我ら神祖と共に歩む者なり-.光吉猛修VS穴山大輔VSKaiVS水野健治VS大国奏音.png",
+      227
+    ],
+    [
+      "AT/YouaretheMiserable.tpazolite.png",
+      225
+    ],
+    [
+      "IN/DesultorySignals.technoplanet.png",
+      171
+    ],
+    [
+      "HD/AvataarReincarnationofKalpa.ScarletteakaCrYmson.png",
+      153
+    ],
+    [
+      "IN/Bloom.targ麻团qwq.png",
+      146
+    ],
+    [
+      "HD/Bloom.targ麻团qwq.png",
+      118
+    ],
+    [
+      "IN/Incyde.YbeLL.png",
+      116
+    ],
+    [
+      "IN/双重间谍DoubleAgent.WAVAV.png",
+      107
+    ],
+    [
+      "IN/青丘.BLACK0.png",
+      106
+    ],
+    [
+      "IN/RIPPER.Friedwav.png",
+      96
+    ],
+    [
+      "AT/Shadow.SumaiLightvs姜米條.png",
+      96
+    ],
+    [
+      "AT/Igallta.SeURa.png",
+      82
+    ],
+    [
+      "AT/StardustRAY.kanonevsBlackY.png",
+      82
+    ],
+    [
+      "IN/Retribution.nmyKryexe.png",
+      80
+    ],
+    [
+      "IN/GungnirFracture.Kryexe.png",
+      78
+    ],
+    [
+      "IN/996.李化禹.png",
+      77
+    ],
+    [
+      "EZ/Helios.NOABotaNya.png",
+      77
+    ],
+    [
+      "AT/volcanic.DETROakaルゼ.png",
+      76
+    ],
+    [
+      "HD/风屿.闫东炜.png",
+      76
+    ]
+  ],
+  "rule": "b[i] < tail - 1e-9 and min|x[i]-hold_x| < hold_clear (all note types incl Drag/Hold/Flick)"
+}
