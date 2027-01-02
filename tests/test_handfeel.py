@@ -152,11 +152,34 @@ class ComparisonTests(unittest.TestCase):
         samples = report['per_chart'][0]['samples']
         self.assertEqual(samples[0]['rapid_order']['agreement'], 1)
         self.assertNotIn('trace', samples[0])
-        self.assertEqual(report['aggregate']['rapid_order']['compared'], 6)
-        m = report['aggregate']['metrics']
+        self.assertNotIn('aggregate', report)
+        self.assertEqual(list(report['by_difficulty']), ['IN'])
+        self.assertEqual(report['by_difficulty']['IN']['rapid_order']['compared'], 6)
+        m = report['by_difficulty']['IN']['metrics']
         self.assertEqual(m['chart_jacks']['delta'], 1.5)
         self.assertEqual(m['drag_continuity']['pairs'], 0)
         self.assertIsNone(m['drag_continuity']['mae'])
+        json.dumps(report, allow_nan=False)
+
+    def test_in_and_at_are_never_pooled(self):
+        s_in = self.song()
+        s_at = A.song_features(dict(
+            x=np.array([2., -2., 2., -2.]), b=np.arange(4) / 10,
+            t=np.full(4, TAP), tail=np.full(4, np.nan), file='hard.png', diff='AT'))
+        comparison = hands.Comparison([s_in, s_at], hands.Options(bpm=120))
+        comparison.add(0, s_in, 1, -s_in['xg'])
+        comparison.add(1, s_at, 1, np.full(4, 5.0))
+        report = comparison.report()
+        self.assertEqual(list(report['by_difficulty']), ['IN', 'AT'])
+        self.assertEqual(report['by_difficulty']['IN']['charts'], 1)
+        self.assertEqual(report['by_difficulty']['IN']['runs'], 1)
+        self.assertEqual(report['by_difficulty']['AT']['charts'], 1)
+        self.assertEqual(report['by_difficulty']['AT']['runs'], 1)
+        self.assertEqual(report['by_difficulty']['IN']['rapid_order']['compared'], 3)
+        self.assertEqual(report['by_difficulty']['AT']['rapid_order']['compared'], 3)
+        self.assertEqual(report['by_difficulty']['IN']['metrics']['notes']['reference'], 4)
+        self.assertEqual(report['by_difficulty']['IN']['metrics']['notes']['generated'], 4)
+        self.assertEqual(report['by_difficulty']['AT']['metrics']['notes']['generated'], 4)
         json.dumps(report, allow_nan=False)
 
     def test_order_baseline_includes_only_comparable_decisions(self):

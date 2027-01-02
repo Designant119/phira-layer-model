@@ -59,14 +59,18 @@ after CSV loading. Chords print left to right and repeat the same `group` and
 `chord_cost` on each row. Count each group once. A null finger marks an unassigned
 contact. The trace can be large.
 
-- `aggregate.metrics` reports equal-weight chart/seed means, signed generated minus
-  reference delta and mean absolute difference. Each metric includes only pairs with
-  both values defined. Check `pairs` before comparing rates. Undefined ratios are null.
+- `by_difficulty.<diff>.metrics` reports equal-weight chart/seed means, signed
+  generated minus reference delta and mean absolute difference separately for each
+  difficulty (for example `by_difficulty.IN` and `by_difficulty.AT`). IN and AT are
+  never pooled together. Each metric includes only pairs with both values defined.
+  Check `pairs` before comparing rates. Undefined ratios are null. Each difficulty
+  group also includes its own `charts` and `runs` counts.
 - `rapid_order` compares same-hand versus switch decisions on consecutive solo
   non-Drag attacks within 150 ms. Chords and Drags interrupt this sequence. Mirroring
   every hand preserves the decisions. `possible` includes all such transitions,
-  `compared` requires both paths to have assigned both endpoints. The aggregate pools
-  transitions across runs. Compare `agreement` against `always_switch_agreement`.
+  `compared` requires both paths to have assigned both endpoints. Each difficulty
+  group's summary pools transitions across runs only within that difficulty. Compare
+  `agreement` against `always_switch_agreement`.
   `balanced_agreement` averages the match rates for reference switches and stays,
   and is null if either class is absent. Agreement measures resemblance to one
   inferred reference path. Other playable solutions can disagree.

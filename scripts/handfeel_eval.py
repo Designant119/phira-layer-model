@@ -81,6 +81,26 @@ def _aggregate(charts):
     return dict(metrics=metrics, rapid_order=_order_summary(**counts))
 
 
+_DIFFICULTY_ORDER = {'EZ': 0, 'HD': 1, 'IN': 2, 'AT': 3, 'SP': 4}
+
+
+def _by_difficulty(charts):
+    """Aggregate per difficulty; never pool IN/AT or other levels together."""
+    groups = {}
+    for chart in charts:
+        groups.setdefault(str(chart['diff']), []).append(chart)
+    order = sorted(groups, key=lambda diff: (_DIFFICULTY_ORDER.get(diff, 99), diff))
+    result = {}
+    for diff in order:
+        rows = groups[diff]
+        result[diff] = dict(
+            charts=len(rows),
+            runs=sum(len(row['samples']) for row in rows),
+            **_aggregate(rows),
+        )
+    return result
+
+
 class Comparison:
     """One reference solve per chart. No scores or assignments feed the sampler."""
 
@@ -124,5 +144,7 @@ class Comparison:
             config=asdict(self.options.config),
             bpm_source='override' if self.options.bpm is not None else str(self.options.bpm_map or DEFAULT_MAP),
             charts=len(charts), runs=sum(len(c['samples']) for c in charts),
-            skipped=self.skipped, aggregate=_aggregate(charts), per_chart=charts,
+            skipped=self.skipped,
+            by_difficulty=_by_difficulty(charts),
+            per_chart=charts,
         )
