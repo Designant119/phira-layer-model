@@ -1,11 +1,16 @@
-"""手感代理指标（口径同 tmp/zc24a_feel_real.py）。谱面顺序统一为 (beat, x)。
+"""手感代理指标（口径同 tmp/zc24a_feel_real.py）。手感统计按 (beat, x) 排序，模型输入按骨架排序。
 
 chart_metrics 返回：
   顺序门: dragstep(连续 drag 步长中位) lag2 near(排法近重复) ex(排法精确重复)
   性状:   dxmed meanabs lag1 tight reuse8 tv2 fast3 chord
 song_traits 返回整曲 6 维曲风向量（扩散模型的条件）。
 """
+import os, json
 import numpy as np, pandas as pd
+if __package__:
+    from .clearance import skeleton_order
+else:
+    from clearance import skeleton_order
 
 TYPES = {'Tap': 0, 'Drag': 1, 'Hold': 2, 'Flick': 3}
 TNAMES = ['Tap', 'Drag', 'Hold', 'Flick']
@@ -150,17 +155,54 @@ def chart_metrics(x, b, t, pooled):
     return out
 
 
+_FROZEN_SPLIT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'models', 'split_frozen.json')
+
+
+def frozen_split(path=None):
+    """The manifest is required. Never reshuffle a changed corpus silently."""
+    path = _FROZEN_SPLIT if path is None else path
+    with open(path, encoding='utf-8') as stream:
+        manifest = json.load(stream)
+    if not isinstance(manifest, dict):
+        raise ValueError(f'{path}: expected a split manifest')
+    groups = []
+    seen = set()
+    for name in ('train', 'val', 'test'):
+        files = manifest.get(name)
+        if (not isinstance(files, list) or not files
+                or any(not isinstance(f, str) or not f.strip() for f in files)
+                or len(files) != len(set(files)) or seen.intersection(files)):
+            raise ValueError(f'{path}: missing, invalid or overlapping {name} entries')
+        groups.append(set(files))
+        seen.update(files)
+    subsets = set()
+    for name in ('bench', 'eval45'):
+        files = manifest.get(name, [])
+        if (not isinstance(files, list) or not all(isinstance(f, str) and f in groups[2] for f in files)
+                or len(files) != len(set(files)) or subsets.intersection(files)):
+            raise ValueError(f'{path}: {name} must be a disjoint subset of test')
+        subsets.update(files)
+    return tuple(groups)
+
+
 def split_songs(songs):
-    """与 step4t 同口径: seed42 打乱曲名, 前 20% 为测试"""
-    songs = sorted(set(songs)); rng = np.random.RandomState(42); rng.shuffle(songs)
-    k = max(1, len(songs) // 5); return set(songs[k:]), set(songs[:k])
+    """Legacy two-way split. Validation joins training, new songs join training."""
+    songs = set(songs)
+    test = songs & frozen_split()[2]
+    return songs - test, test
 
 
 def load_charts(csv):
-    df = pd.read_csv(csv); df = df[df['type'].isin(TYPES)]
+    """Load aligned arrays in skeleton order, including older CSVs without tails."""
+    df = pd.read_csv(csv)
+    df = df[df['type'].isin(TYPES)]
     out = []
     for (dif, f), g in df.groupby(['diff', 'file'], sort=False):
-        g = g.sort_values(['beat', 'x'])
-        out.append(dict(diff=dif, file=f, x=g['x'].values.astype(float), b=g['beat'].values.astype(float),
-                        t=g['type'].map(TYPES).values.astype(int), multi=g['multi'].values.astype(float)))
+        b = g['beat'].to_numpy(float)
+        t = g['type'].map(TYPES).to_numpy(int)
+        tail = g['tail_beat'].to_numpy(float) if 'tail_beat' in g else np.full(len(g), np.nan)
+        multi = g['multi'].to_numpy(float) if 'multi' in g else g['beat'].duplicated(False).to_numpy(float)
+        idx = skeleton_order(b, t, tail, f'{dif}/{f}')
+        out.append(dict(diff=dif, file=f, x=g['x'].to_numpy(float)[idx], b=b[idx],
+                        t=t[idx], multi=multi[idx], tail=tail[idx]))
     return out

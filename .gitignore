@@ -9,3 +9,5 @@ step4*.png
 official_notes.csv
 official_notes_raw.csv
 official_notes_info.json
+official_notes_raw_info.json
+/models/*.pt

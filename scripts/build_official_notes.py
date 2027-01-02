@@ -33,22 +33,25 @@ import collections
 import json
 import math
 import os
-import re
 import unicodedata
 import zipfile
 
 import pandas as pd
 
+if __package__:
+    from .clearance import in_bounds
+else:
+    from clearance import in_bounds
+
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_ZIP = '/home/user/Doubao/chats/38457172795926018/噪域研究/charts_by_song.zip'
-DEFAULT_OLD_CSV = os.path.join(PROJECT, 'step3_notes_dedup.csv')
-DEFAULT_OUT = os.path.join(PROJECT, 'official_notes.csv')
-DEFAULT_INFO = os.path.join(PROJECT, 'official_notes_info.json')
+DEFAULT_OLD_CSV = os.path.join(PROJECT, 'step3_notes_dedup_v2.csv')
+DEFAULT_OUT = os.path.join(PROJECT, 'official_notes_raw.csv')
+DEFAULT_INFO = os.path.join(PROJECT, 'official_notes_raw_info.json')
 DIFFS = ('EZ', 'HD', 'IN', 'AT', 'SP')
 RPE_TYPE = {1: 'Tap', 2: 'Drag', 3: 'Hold', 4: 'Flick'}
 WIDTH_CELLS = 16.0             # 横向 16 格，中线 0，边界 ±8
 NOTE_X_CELLS = 0.9             # 1X=0.05625W；1 格=W/16 → 0.05625*16=0.9 格
-X_LIMIT = 7.9                  # 训练/采样安全边界
 MAX_ROT_DEG = 30.0             # 判定线旋转角超过 30° 的音符整条剔除
 V1_X_DENOM = 880.0             # formatVersion=1 的 x 像素范围 0..880
 
@@ -230,7 +233,7 @@ def parse_rpe(d):
                     continue
                 line_x = _curve_val(mv, tick, 0.5)
                 x = _screen_x_cells(line_x, theta, pos)
-                if not math.isfinite(x) or abs(x) > X_LIMIT:
+                if not in_bounds(x):
                     continue
                 # 同一谱内同一屏幕位置/拍点/类型/时长的重复事件（上下列表/重叠判定线）去重；
                 # 键里必须带屏幕 x：不同判定线上 raw positionX 相同但投影 x 不同的音要保留
@@ -243,7 +246,7 @@ def parse_rpe(d):
                 rows.append((beat, typ, x, tail))
     # 同一拍若有多个音，multi 仅作兼容列（v4 特征不用它）
     beat_counts = collections.Counter(round(r[0], 6) for r in rows)
-    rows.sort(key=lambda z: (z[0], z[2], z[1]))
+    rows.sort(key=lambda z: (z[0], z[1] != 'Hold', z[1]))
     out = []
     for beat, typ, x, tail in rows:
         out.append({
@@ -262,7 +265,16 @@ def main():
     ap.add_argument('--old-csv', default=DEFAULT_OLD_CSV)
     ap.add_argument('--out', default=DEFAULT_OUT)
     ap.add_argument('--info', default=DEFAULT_INFO)
+    ap.add_argument('--overwrite', action='store_true', help='explicitly replace existing raw outputs')
     a = ap.parse_args()
+    outputs = [os.path.realpath(p) for p in (a.out, a.info)]
+    if set(outputs) & {os.path.realpath(a.zip), os.path.realpath(a.old_csv)}:
+        ap.error('outputs cannot overwrite inputs')
+    if len(set(outputs)) != 2 or any(os.path.basename(p) == 'official_notes.csv' for p in outputs):
+        ap.error('use distinct raw output paths and run clean_hold_overlaps.py for official_notes.csv')
+    for path in outputs:
+        if os.path.exists(path) and not a.overwrite:
+            ap.error(f'{path} already exists (use --overwrite to replace raw output)')
 
     old_files, full, prefix, aliases = build_old_file_index(a.old_csv)
     all_rows = []
@@ -305,7 +317,9 @@ def main():
             print(f'解析 {i+1}/{len(names)} 张', flush=True)
 
     df = pd.DataFrame(all_rows, columns=['diff', 'file', 'type', 'multi', 'x', 'beat', 'tail_beat'])
-    df.to_csv(a.out, index=False)
+    if df.empty:
+        raise ValueError('no notes parsed, refusing to write empty outputs')
+    df.to_csv(a.out, index=False, mode='w' if a.overwrite else 'x')
     meta = {
         'source_zip': a.zip,
         'n_charts': len(info),
@@ -326,7 +340,7 @@ def main():
         },
         'charts': info,
     }
-    with open(a.info, 'w', encoding='utf-8') as fh:
+    with open(a.info, 'w' if a.overwrite else 'x', encoding='utf-8') as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=2)
     print(json.dumps({k: meta[k] for k in ('n_charts', 'n_notes', 'by_diff', 'by_type', 'x_min', 'x_max', 'beat_min', 'beat_max')}, ensure_ascii=False, indent=2))
     print('映射统计:', collections.Counter(x['mapping'] for x in info))

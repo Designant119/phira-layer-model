@@ -7,16 +7,15 @@
       样本少的格子向父表收缩。曲风轨迹保留一个「4 小节抖动」对照臂, 用数据回答有没有用。
 用法:
   python3 scripts/seg_style.py sweep [--songs 20 --round-seeds 2] [--ckpt 权重 --configs state+bucket --out 表.npz]
-      --ckpt: 估表用的检查点 (默认 models/ar_v5b.pt); 表是照该模型自己的生成分布估的, 换权重必须重估
+      --ckpt: 估表用的检查点 (默认 models/ar_v5d.pt); 表是照该模型自己的生成分布估的, 换权重必须重估
 输出 tmp/eval/seg_sweep.log; 违规最少且不比全局表差的配置存 <out> (默认 models/v3s_bundle.npz),
   最优配置的 20 首输出存 tmp/eval/seg/*.csv (可用 scripts/feel_rejudge.py seg=20 复核)。
 """
 import os, sys, time, json, argparse, numpy as np, pandas as pd
 from scipy.stats import ks_2samp
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import torch; torch.set_num_threads(2)
+import torch
 import ar_core as ac, diff_core as dc, ar_core_cal as acc, feel_eval_lib as E
-import feel_metrics as M
 import feel_metrics as M
 from feel_metrics import order, song_traits, TNAMES
 
@@ -60,7 +59,7 @@ def real_side(charts_tr, mu, sd, B=4, drag_bit=False, fill=(np.nan, np.nan)):
     WW = np.concatenate([recent_width(c['x'], c['b'])[8:] for c in charts_tr]); cw = tuple(np.nanpercentile(WW, [100 / 3, 200 / 3]))
     H = np.zeros((B, S, 5, 2, NB))
     for c in charts_tr:
-        x, b, t = order(c['x'], c['b'], c['t']); n = len(x)
+        x, b, t = c['x'], c['b'], c['t']; n = len(x)
         st = acc.state_series(x, b, cw)
         trait = M.song_traits8(x, b, t, fill) if drag_bit else song_traits(x, b, t)
         bk = np.full(n, acc.style_bucket((trait - mu) / sd, drag_bit))
@@ -109,7 +108,9 @@ def win_stats(x, b, t, w=WIN):
     for j in range(W.shape[1]):
         a, c = W[:-1, j], W[1:, j]; ok = np.isfinite(a) & np.isfinite(c)
         cor.append(np.corrcoef(a[ok], c[ok])[0, 1] if ok.sum() > 3 and np.nanstd(a[ok]) > 1e-6 and np.nanstd(c[ok]) > 1e-6 else np.nan)
-    return np.nanstd(W, 0), np.array(cor)
+    # Some windows have no Drag pair, leaving an entire statistic undefined.
+    std = [np.nanstd(col) if np.isfinite(col).any() else np.nan for col in W.T]
+    return np.array(std), np.array(cor)
 
 
 def win_summary(xs_list, cs):
@@ -126,17 +127,41 @@ def violations(sr, cr, gate, ks, sdr=None):
     return v
 
 
+def calibration_inputs(charts, styles, count):
+    """Fit on training charts, rank on validation charts, leave test untouched."""
+    train, val, _ = ac.split3(c['file'] for c in charts)
+    pool = [c for c in charts if c['file'] in train]
+    choices = [s for s in styles if s[0] in train]
+    eligible = sorted((c for c in charts if c['diff'] == 'IN' and len(c['b']) >= 300),
+                      key=lambda c: c['file'])
+    fit = [c for c in eligible if c['file'] in train][:count]
+    bench = [c for c in eligible if c['file'] in val][:count]
+    if not fit or not bench or not choices:
+        raise ValueError('calibration needs training styles, training charts and validation charts')
+    return pool, fit, bench, choices
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('cmd', nargs='?', default='sweep', choices=['sweep'])
     ap.add_argument('--songs', type=int, default=20); ap.add_argument('--round-seeds', type=int, default=2)
     ap.add_argument('--out', default=os.path.join(E.W, 'models', 'v3s_bundle.npz')); ap.add_argument('--configs', default=None)
-    ap.add_argument('--ckpt', default=None, help='估表用的检查点, 默认 models/ar_v5b.pt (可用 AR_MODEL 覆盖); 校准表必须跟着权重走')
+    ap.add_argument('--ckpt', default=None, help='估表用的检查点, 默认 models/ar_v5d.pt (可用 AR_MODEL 覆盖); 校准表必须跟着权重走')
     a = ap.parse_args(); t0 = time.time()
-    R, bands, charts = E.real_ref(); pooled = E.pooled_train(charts); bench = E.bench_set(charts)[:a.songs]
-    m, ck = acc.load(a.ckpt); mu, sd = np.asarray(ck['mu']), np.asarray(ck['sd']); styles = ck['style_table']
+    if min(a.songs, a.round_seeds) <= 0:
+        ap.error('songs and round-seeds must be positive')
+    torch.set_num_threads(2)
+    m, ck = acc.load(a.ckpt)
+    mu, sd = np.asarray(ck['mu']), np.asarray(ck['sd'])
+    charts_tr, fit, bench, styles = calibration_inputs(dc.load_charts(ac.chart_csv()), ck['style_table'], a.songs)
+    pooled = M.pooled_ref([order(c['x'], c['b'], c['t']) for c in charts_tr])
+    R = pd.DataFrame([E.metrics_of(c['x'], c['b'], c['t'], pooled) for c in charts_tr])
+    bands = {k: np.nanpercentile(R[k], [0, 2.5, 97.5, 100]) for k in E.RANGE_TRAITS}
+    # E.judge reads this process-wide cache, potentially populated by an
+    # earlier evaluation on another split.
+    E._DRAG.clear()
+    E.drag_bands(charts_tr)
     DRAG = int(ck.get('n_style', 6)) == 8; B = 8 if DRAG else 4; fill = tuple(ck.get('fill', (np.nan, np.nan)))   # v6 起: 曲风桶多一位 drag 黏度
-    rng0 = np.random.RandomState(0); pick = [styles[rng0.randint(len(styles))][2] for _ in bench]
-    tr, te = dc.split_songs([c['file'] for c in charts]); charts_tr = [c for c in charts if c['file'] in tr]
+    rng0 = np.random.RandomState(0); pick = [styles[rng0.randint(len(styles))][2] for _ in range(max(len(fit), len(bench)))]
     Hr, cw = real_side(charts_tr, mu, sd, B, DRAG, fill)
     print(f"训练曲谱 {len(charts_tr)}; 状态切点: 近期跳变中位 {cw[0]:.2f}/{cw[1]:.2f} 格; 用时 {time.time()-t0:.0f}s", flush=True)
     hs = Hr.sum((2, 3, 4)); print("真谱各状态的 note 占比 (%): " + " ".join(f"s{i}:{100*hs[:, i].sum()/hs.sum():.1f}" for i in range(S)))
@@ -145,8 +170,8 @@ def main():
     print(f"真谱参照 ({len(bench)} 首, 32-note 窗口): 曲内 std " + " ".join(f"{n} {v:.3f}" for n, v in zip(WNAMES, real_std))
           + " | 相邻相关 " + " ".join(f"{n} {v:.3f}" for n, v in zip(WNAMES, real_cor)))
 
-    def gen(k, seed, calib, jitter=False):
-        c = bench[k]; zq = jitter_seq(c['b'], acc.standardize(pick[k], ck), seed) if jitter else None
+    def gen(k, seed, calib, jitter=False, *, charts=bench):
+        c = charts[k]; zq = jitter_seq(c['b'], acc.standardize(pick[k], ck), seed) if jitter else None
         x, fam = acc.sample_chart_cal(m, ck, c['b'], c['t'], pick[k], seed, calib, z_seq=zq, return_fam=True)
         bk = np.full(len(x), acc.style_bucket(acc.standardize(pick[k], ck), DRAG)) if zq is None else np.array([acc.style_bucket(zq[s], DRAG) for s in range(0, len(x), ac.L) for _ in range(min(ac.L, len(x) - s))])
         return x, fam, c, bk
@@ -158,7 +183,7 @@ def main():
         return H
 
     rs = a.round_seeds
-    items0 = [gen(k, 1000 * k + s, None) for k in range(len(bench)) for s in range(rs)]
+    items0 = [gen(k, 1000 * k + s, None, charts=fit) for k in range(len(fit)) for s in range(rs)]
     Hm0 = model_hist(items0); print(f"未校准参照生成完毕 用时 {time.time()-t0:.0f}s", flush=True)
     results = []
     for name, use_state, use_bucket, jitter, nodrag in CONFIGS:
@@ -166,7 +191,7 @@ def main():
         R1 = np.clip(fit_ratio(Hr, Hm0, use_state, use_bucket), 0.25, 4.0)
         if nodrag: R1[:, :, :, 1, :] = 1.0
         calib1 = acc.Calib(R1, cw, drag_bit=DRAG)
-        items1 = [gen(k, 1000 * k + s, calib1, jitter) for k in range(len(bench)) for s in range(rs)]
+        items1 = [gen(k, 1000 * k + s, calib1, jitter, charts=fit) for k in range(len(fit)) for s in range(rs)]
         R2 = np.clip(R1 * fit_ratio(Hr, model_hist(items1), use_state, use_bucket), 0.25, 4.0)
         if nodrag: R2[:, :, :, 1, :] = 1.0
         calib2 = acc.Calib(R2, cw, drag_bit=DRAG)
@@ -189,7 +214,7 @@ def main():
         return dict(gate=gate, sr=sr, cr=cr, ks=ks, sdr=sdr, med={k: float(np.nanmedian(g(k))) for k in ('dxmed', 'reuse8', 'lag1', 'dsame', 'dstep', 'near', 'meanabs')},
                     viol=violations(sr, cr, gate, ks, sdr), mets=mets)
 
-    ev0 = evaluate('raw', items0[::max(1, a.round_seeds)])
+    ev0 = evaluate('raw', [gen(k, 1000 * k, None) for k in range(len(bench))])
     evs = [(n, evaluate(n, f)) for (n, us, ub, jt, R2, f) in results]
     print(f"\n== 消融 ({len(bench)} 首, 窗口 32 note; 比值 = 生成 / 真谱, 验收: std 比值 0.8–1.2, 相邻相关比值 0.5–1.5, 新门 >= 0.95) ==")
     print(f"{'配置':22s} {'新门':>5s} | {'曲内std比值 ' + '/'.join(WNAMES):38s} | {'相邻相关比值 dxmed/reuse8/dsame':28s} | {'中位 dxmed/reuse8/lag1/dsame/dstep':36s} | KS dx/reuse/lag1")
@@ -197,12 +222,13 @@ def main():
     for n, e in rows:
         print(f"{n:22s} {e['gate']:5.2f} | " + " ".join(f"{v:5.2f}" for v in e['sr']) + f" ({'/'.join(WNAMES)}) | "
               + " ".join(f"{e['cr'][i]:5.2f}" for i in (0, 1, 3)) + " (dxmed/reuse8/dsame) | "
-              + " ".join(f"{e['med'][k]:.2f}" for k in ('dxmed', 'reuse8', 'lag1', 'dsame', 'dstep')) + f" | " + " ".join(f"{e['ks'][k]:.2f}" for k in ('dxmed', 'reuse8', 'lag1')))
+              + " ".join(f"{e['med'][k]:.2f}" for k in ('dxmed', 'reuse8', 'lag1', 'dsame', 'dstep')) + " | " + " ".join(f"{e['ks'][k]:.2f}" for k in ('dxmed', 'reuse8', 'lag1')))
     print("跨曲标准差之比 (生成/真谱): " + " | ".join(f"{n} " + " ".join(f"{k}:{e['sdr'][k]:.2f}" for k in ('dxmed', 'reuse8', 'lag1', 'dsame', 'dstep')) for n, e in rows))
     print("\n违规清单 (硬: 曲内std / 相邻相关 / drag 两项跨曲离散 / 新门; KS 另列):")
     for n, e in rows: print(f"  {n:22s} {e['viol']}  KS>0.2: {[k for k, v in e['ks'].items() if v > 0.2]}")
     def badness(e):   # 选型用: 违规数 → 新门 → 离 1 的距离 (每项最多记 1; nan / 负相关记 1)
-        d = [min(v, 1.0) if np.isfinite(v) else 1.0 for v in np.abs(np.log(e['sr']))] + [min(v, 1.0) if np.isfinite(v) else 1.0 for v in np.abs(np.log(e['cr'][[0, 1, 3]]))]
+        ratios = np.r_[e['sr'], e['cr'][[0, 1, 3]]]
+        d = [min(abs(np.log(v)), 1.) if np.isfinite(v) and v > 0 else 1. for v in ratios]
         return (len(e['viol']), -e['gate'], float(np.nanmean(d)) if np.isfinite(d).any() else 3.0)
     order_ = sorted(evs, key=lambda ne: badness(ne[1]))
     best_name, best_ev = order_[0]; best = [r for r in results if r[0] == best_name][0]
@@ -212,7 +238,7 @@ def main():
         pd.DataFrame(dict(beat=c['b'], type=[TNAMES[v] for v in c['t']], x=x)).to_csv(os.path.join(E.W, 'tmp', 'eval', 'seg', f'{k}_s0.csv'), index=False)
     json.dump(dict(best=best_name, rows={n: {k: v for k, v in e.items() if k not in ('mets', 'viol')} for n, e in rows}, viol={n: e['viol'] for n, e in rows}),
               open(os.path.join(E.W, 'tmp', 'eval', 'seg_sweep.json'), 'w'), indent=1, default=lambda o: o.tolist() if hasattr(o, 'tolist') else float(o))
-    print(f"\n选型: {best_name} → 校准表存 {a.out}; 用 AR_CALIB={a.out} 跑 tmp/eval45.py 在 45 首上复核; 用时 {time.time()-t0:.0f}s")
+    print(f"\n选型: {best_name} → 校准表存 {a.out}; 用时 {time.time()-t0:.0f}s")
 
 
 if __name__ == '__main__':

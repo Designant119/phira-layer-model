@@ -15,6 +15,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ar_core as ac
 import diff_core as dc
 import feel_metrics as M
+from attn_candidates import FAMILY, Skeleton, distribution
+from clearance import Rules
 
 EDGES = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 16.001])
 NB = len(EDGES) - 1
@@ -28,12 +30,7 @@ CKPT_PATH = os.path.join(dc.W, 'models', 'ar_v5d.pt')
 
 
 def fam_of_tokens():
-    f = np.zeros(ac.V, int)
-    f[ac.REF0:ac.REL0] = 2
-    f[ac.REL0:ac.NEW0] = 3
-    f[ac.NEW0:] = 4
-    f[ac.CTX0 + ac.C:ac.REF0] = 1
-    return f
+    return FAMILY.copy()
 
 
 FTOK = fam_of_tokens()
@@ -43,7 +40,7 @@ DRAG0 = np.zeros(ac.V, int); DRAG1 = np.ones(ac.V, int)
 def load(ckpt=None):
     """默认 CKPT_PATH (生产: models/ar_v5d.pt); 环境变量 AR_MODEL 或 ckpt 可指定别的检查点。"""
     p = ckpt or os.environ.get('AR_MODEL') or CKPT_PATH
-    if not os.path.exists(p): p = os.path.join(dc.W, 'tmp', 'ar_v3.pt')
+    if not os.path.isfile(p): raise FileNotFoundError(p)
     return ac.load_ar(p)
 
 
@@ -115,11 +112,14 @@ class Calib:
 def load_calib(path=None):
     """默认读 RATIO_PATH (生产表); 环境变量 AR_CALIB 或 path 可指定别的表 (.npy = 旧全局表, .npz = 分表 bundle)"""
     p = path or os.environ.get('AR_CALIB') or RATIO_PATH
-    if not os.path.exists(p): p = os.path.join(dc.W, 'tmp', 'eval', 'v3c_ratio.npy')
-    if not os.path.exists(p): return None
+    p = os.fspath(p)
+    if not os.path.isfile(p):
+        if path or os.environ.get('AR_CALIB'):
+            raise FileNotFoundError(p)
+        return None
     if p.endswith('.npz'):
-        z = np.load(p, allow_pickle=True)
-        return Calib(z['table'], tuple(z['cw']), name=p, drag_bit=bool(z['drag_bit']) if 'drag_bit' in z.files else False)
+        with np.load(p) as z:
+            return Calib(z['table'], tuple(z['cw']), name=p, drag_bit=bool(z.get('drag_bit', False)))
     return Calib.global_(np.load(p), name=p)
 
 
@@ -150,53 +150,50 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
     drag_bit = bool(calib is not None and calib.drag_bit)
     if drag_bit and len(z_song) < 8: raise ValueError('校准表按 drag 黏度分桶 (8 桶), 需要 8 维曲风的模型 (v6 起); 换模型或换表')
     if calib is not None and calib.table.shape[0] != (8 if drag_bit else 4): raise ValueError(f'校准表形状 {calib.table.shape} 与 drag_bit={drag_bit} 不符')
-    n = len(b); RF = ac.rhythm_feats(b, t); refs = ac.rhythm_refs(b, t)
+    n = len(b); RF = ac.rhythm_feats(b, t)
+    sk = Skeleton(b, t, rules=Rules(sb_min=sb_min, tick_tol=1e-9))
     out = np.zeros(n); fam = np.full(n, -1, int)
     ls = LocalState(calib.cw) if calib is not None else None
-    rng = np.random.RandomState(seed); torch.manual_seed(int(rng.randint(1 << 30)))
+    rng = np.random.RandomState(seed)
     for s in range(0, n, ac.L):
         m_ = min(ac.L, n - s); z = z_song if z_seq is None else np.asarray(z_seq[s], float); bk = style_bucket(z, drag_bit)
         CF = dc.ctx_feats(out, b, t); cond = dc.chunk_cond(out, b, t, RF, CF, s, z)
-        ctx_x, ctx_ok = ac.ctx_from_cond(cond); ref_x, ref_ok = refs_block(out, refs, s, m_)
+        ref_x, ref_ok = refs_block(out, sk.refs, s, m_)
         cond_t = torch.from_numpy(cond)[None].to(ac.DEV); toks = np.full(ac.L, -1, int); xs = np.zeros(ac.L)
         with torch.no_grad():
             for i in range(m_):
                 g = s + i
-                y = torch.from_numpy(toks)[None].to(ac.DEV); valid = torch.from_numpy((toks >= 0).astype(np.float32))[None].to(ac.DEV)
-                rx = torch.from_numpy(ref_x / 8.0)[None].float().to(ac.DEV); rk = torch.from_numpy(ref_ok.astype(np.float32))[None].to(ac.DEV)
-                logits = model(cond_t, y, torch.from_numpy(xs / 8.0)[None].float().to(ac.DEV), valid, rx, rk)[0, i].cpu().numpy() / temp
-                logits[ac.CTX0: ac.CTX0 + ac.C][~ctx_ok] = -1e9
-                if i < ac.N_LAG: logits[ac.LAG0 + i: ac.LAG0 + ac.N_LAG] = -1e9
-                logits[ac.REF0: ac.REF0 + ac.N_REF * ac.N_OFF][np.repeat(~ref_ok[i], ac.N_OFF)] = -1e9
-                p = np.exp(logits - logits.max())
-                p_sb_save = None
-                if i >= 1 or ctx_ok[-1]:
-                    prev = xs[i - 1] if i >= 1 else ctx_x[-1]
-                    xt = token_positions(i, xs, ctx_x, ref_x)
-                    p[np.abs(xt) > 7.9] = 0.0      # 场地边界: 真谱 |x| <= 7.79; 「先例+偏移」「相对移动」会把位置推出 ±8, 这里屏蔽
+                # Within-block references and calibration state must see the
+                # positions already drawn in this block, not the initial zeros.
+                ref_x[i, ref_ok[i]] = out[sk.refs[g, ref_ok[i]]]
+                cand = sk.candidates(out, g)
+                xt = cand.pos[0]
+                support = cand.support(same_beat=same_beat_mask)[0][0]
+                allowed = support.copy()
+                y = torch.from_numpy(toks)[None].to(ac.DEV)
+                valid = (y >= 0).float()
+                rx = torch.from_numpy(ref_x / 8.0)[None].float().to(ac.DEV)
+                rk = torch.from_numpy(ref_ok)[None].float().to(ac.DEV)
+                logits = model(cond_t, y, torch.from_numpy(xs / 8.0)[None].float().to(ac.DEV),
+                               valid, rx, rk)[0, i].cpu()
+                weights = None
+                if g:
+                    prev = out[g - 1]
                     if calib is not None:
-                        p = p * calib.mult(ls.index(), bk, DRAG1 if (g >= 1 and t[g] == 1 and t[g - 1] == 1) else DRAG0, bin_of(np.abs(xt - prev)))
-                    # 同拍最小间距 (2026-12-19 修完 Flick 双瓣后重算): 全库 50199 对同拍相邻里 <1.5 格只有 57 对 (0.11%), <2 格 351 对 (0.7%),
-                    # 最近 1.74 格; 原 sb_min=0.75 是照污染数据 (把 Flick 一分为二) 定的。sb_min=2.0 时同拍对还会挤在 2–3 格 (bench 392 对, 真谱 23 对);
-                    # 提到 3.0 后 bench 0 对落在 2–3 格, 3-4 格/≥4 格 与真谱同形; 45 首新门 1.000 (dxmed 3.75 vs 真谱 3.70)。
-                    p_sb_save = None
-                    if same_beat_mask and g >= 1 and abs(b[g] - b[g - 1]) <= 1e-9:      # same_beat_mask=False 用于检验「模型自己学会了没有」
-                        same = [xs[q] for q in range(i) if abs(b[s + q] - b[g]) <= 1e-9] + [out[j] for j in range(max(0, s - 4), s) if abs(b[j] - b[g]) <= 1e-9]
-                        if same:
-                            p_sb_save = p.copy()        # 兜底: sb_min 太宽把候选全屏蔽时 (高密同拍多押) 退回屏蔽前
-                            p[np.abs(xt[None, :] - np.asarray(same)[:, None]).min(0) < sb_min] = 0.0
+                        drag = DRAG1 if t[g] == t[g - 1] == 1 and b[g] - b[g - 1] > 1e-9 else DRAG0
+                        weights = torch.as_tensor(calib.mult(ls.index(), bk, drag, bin_of(np.abs(xt - prev))))
                     # 可选 (min_repeat_ms > 0): 最近 G 毫秒内用过的位置, ±0.75 格内不再落 note —— 「同位置至少隔 G 毫秒」。
                     # 真谱自己有 22% 的同位置重复不足 230ms, 所以只作可选项。时间单调, 往回扫到超出 G 为止。
                     if min_repeat_ms > 0 and ms_per_beat is not None and g >= 1:
                         Tms = b[g] * ms_per_beat; q = g - 1; recent = []
                         while q >= 0 and Tms - b[q] * ms_per_beat < min_repeat_ms:
                             recent.append(xs[q - s] if q >= s else out[q]); q -= 1
-                        if recent: p[np.abs(xt[None, :] - np.asarray(recent)[:, None]).min(0) < 0.75] = 0.0
+                        if recent: allowed[np.abs(xt[None, :] - np.asarray(recent)[:, None]).min(0) < 0.75] = False
                     # 可选 (min_tapgap_ms > 0): 「同列的 Tap→Tap/Hold 至少隔 G ms」—— 本条是 Tap/Hold, 上一条 (不同拍) 是 Tap 且不足 G ms,
                     # 就不许落在上一条那一列 (±0.75 格)。不丢 note, 只挪位置。同拍多押不受影响。
                     if min_tapgap_ms > 0 and ms_per_beat is not None and g >= 1 and t[g] in (0, 2) and t[g - 1] == 0 \
                             and 1e-6 < (b[g] - b[g - 1]) * ms_per_beat < min_tapgap_ms:
-                        p[np.abs(xt - prev) < 0.75] = 0.0
+                        allowed[np.abs(xt - prev) < 0.75] = False
                     # 默认开 (tap_sep_ms > 0, 需要 BPM): 时间上贴得很近的 Tap/Hold, 要么完全对齐 (成柱), 要么隔开 >= tap_sep_grid 格 ——
                     # 「错开 0.15–1 格」这一带不落 note。依据 (20 首同节奏): 相邻 Tap/Hold 不足 0.15s 时落在这一带的真谱 1%, 生成谱 7%;
                     # 两条 note 差半格又只差零点几秒, 落下来就像粘在一起又没对齐。只管 Tap/Hold (drag/flick 小步连续移动是正常的),
@@ -208,10 +205,14 @@ def sample_chart_cal(model, ck, b, t, style, seed, calib=None, temp=1.0, z_seq=N
                             q -= 1
                         if near:
                             dmin = np.abs(xt[None, :] - np.asarray(near)[:, None]).min(0)
-                            p[(dmin >= 0.15) & (dmin < tap_sep_grid)] = 0.0
-                if p_sb_save is not None and not (p.sum() > 0): p = p_sb_save
-                p /= p.sum(); tok = int(rng.choice(ac.V, p=p))
-                toks[i] = tok; xs[i] = ac.resolve(i, tok, xs, ctx_x, ref_x); fam[g] = ac.token_family(tok)
-                if ls is not None and g >= 1: ls.push(out[g - 1], xs[i], bool(abs(b[g] - b[g - 1]) <= 1e-9))
-        out[s:s + m_] = xs[:m_]
+                            allowed[(dmin >= 0.15) & (dmin < tap_sep_grid)] = False
+                if not allowed.any():
+                    allowed = support  # relax optional timing filters only
+                p = distribution(logits, torch.from_numpy(allowed), temp, weights).numpy().astype(float)
+                tok = int(rng.choice(ac.V, p=p / p.sum()))
+                toks[i] = tok
+                xs[i] = out[g] = xt[tok]
+                fam[g] = FAMILY[tok]
+                if ls is not None and g:
+                    ls.push(out[g - 1], out[g], sk.same_start[g] < g)
     return (out, fam) if return_fam else out

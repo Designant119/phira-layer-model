@@ -1,101 +1,368 @@
-"""新版排键模型验证集体检：CE/type 分项、期望位置偏差、同列质量、重合禁带质量、4音块形误差。
-用法: python3 scripts/eval_attn_v3.py <ckpt> [<ckpt2> ...]
+#!/usr/bin/env python3
+"""Full frozen validation by default, across every difficulty and listed seed.
+
+Hold masses are averaged over all notes with prior live heads. Raw uses the
+model softmax. Sampler uses the deployment filters, temperature and calibration
+before any hard Hold mask, even when measuring hard-masked draws. Family masses
+sum to the total. Null denotes a zero denominator.
 """
-import os, sys, json
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import numpy as np, torch
-import torch.nn.functional as F
-import diff_core as dc, ar_core as ac, ar_attn as A
 
-TN = ['Tap', 'Drag', 'Hold', 'Flick']
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sys
 
-def evaluate(ckpt, batch=2, limit=None):
-    m, ck = A.load_attn(ckpt)
-    z = np.load(os.path.join(A.dc.W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
-    charts = dc.load_charts(os.path.join(A.dc.W, A.DATA_CSV))
-    for c in charts:
-        # 与训练同一套 (beat, x) 重排，tail 必须一起搬，否则 Hold 尾拍会错位
-        o = np.lexsort((np.asarray(c['x'], float), np.asarray(c['b'], float)))
-        c['x'] = np.asarray(c['x'], float)[o]; c['b'] = np.asarray(c['b'], float)[o]; c['t'] = np.asarray(c['t'], int)[o]
-        if c.get('tail') is not None: c['tail'] = np.asarray(c['tail'], float)[o]
-    trc, va, te = ac.split3([c['file'] for c in charts])
-    use_sec = (getattr(m, 'feat_ver', A.FEAT_V3) == A.FEAT_VER) or (m.feat_dim > A.BASE_F_DIM)
-    feat_ver = getattr(m, 'feat_ver', A.FEAT_V3)
-    songs = []
-    for c in charts:
-        if c['file'] not in va: continue
-        s = dict(file=c['file'], diff=c['diff'], t=np.asarray(c['t'], np.int64),
-                 **A.song_features(c, mu, sd, use_sec=use_sec, feat_ver=feat_ver))
-        s['P'] = A._token_positions(c['x'], ac.rhythm_refs(c['b'], c['t'], ac.N_REF)).astype(np.float16)
-        s['xg'] = np.asarray(c['x'], np.float32)
-        s['F'] = A.overlap_forbidden(c['x'], c['b'], c['t'], c.get('tail'), sb_min=3.0, hold_clear=A.HOLD_CLEAR, tick_tol=0.02)
-        songs.append(s)
-    stats = {}
-    tot_n = 0; ce_sum = 0.0; top1 = 0.0
-    type_n = np.zeros(4); type_ce = np.zeros(4); type_top = np.zeros(4)
-    abs_pred = []; abs_gold = []; ex_gold_pairs = []
-    same_p = []; same_g = []; over_p = []; shape_s = 0.0; shape_n = 0
-    songs = sorted(songs, key=lambda s: len(s['y']))
-    if limit: songs = songs[:int(limit)]
-    with torch.no_grad():
-        for st in range(0, len(songs), batch):
-            ss = songs[st:st + batch]
-            ob = A._pad_batch(ss)
-            f, pt, y, msk, ts = ob[:5]; j = 5
-            Fp = ob[j] if 'F' in ss[0] else None
-            if Fp is not None: j += 1
-            if 'P' in ss[0]: xg, Pp = ob[j], ob[j + 1]
-            else: xg = Pp = None
-            f = torch.from_numpy(f).to(A.DEV); pt = torch.from_numpy(pt).to(A.DEV); y = torch.from_numpy(y).to(A.DEV); msk = torch.from_numpy(msk).to(A.DEV); ts = torch.from_numpy(ts).to(A.DEV)
-            lg = m(f, pt, ts, msk)
-            ce_each = F.cross_entropy(lg.reshape(-1, A.V), y.clamp(min=0).reshape(-1), reduction='none').reshape_as(y)
-            ce_sum += float((ce_each * msk).sum().cpu()); top1 += float(((lg.argmax(-1) == y) & msk).sum().cpu()); tot_n += int(msk.sum().cpu())
-            for k in range(4):
-                mk = msk & (ts == k); nk = int(mk.sum().cpu())
-                if nk:
-                    type_n[k] += nk; type_ce[k] += float((ce_each * mk).sum().cpu()); type_top[k] += float(((lg.argmax(-1) == y) & mk).sum().cpu())
-            if Pp is not None:
-                Pt = torch.from_numpy(Pp).float().to(A.DEV); tg = torch.from_numpy(xg).to(A.DEV)
-                p = torch.softmax(lg, -1)
-                vm = (~torch.isnan(Pt)).float(); Pz = torch.nan_to_num(Pt, nan=0.0)
-                mass = (p * vm).sum(-1).clamp(min=1e-6)
-                ex = (p * vm * Pz).sum(-1) / mass
-                mm = msk.cpu().numpy(); exn = ex.cpu().numpy(); tgn = tg.cpu().numpy()
-                for b in range(len(ss)):
-                    n = len(ss[b]['y']); mmb = mm[b, :n]; e = exn[b, :n][mmb]; g = tgn[b, :n][mmb]
-                    abs_pred.append(np.abs(e)); abs_gold.append(np.abs(g)); ex_gold_pairs.append(np.stack([e, g], 1))
-                    prev = np.r_[0.0, g[:-1]]; valid = np.r_[False, np.ones(n - 1, bool)] & mmb
-                    # 同列概率：当前位置 token 距上一步真 x <0.02 的概率质量
-                    sameprob = (p[b, :n] * ((torch.abs(Pz[b, :n] - torch.from_numpy(prev).float().to(A.DEV)[:, None]) < 0.02) & (vm[b, :n] > 0)).float()).sum(-1)
-                    sp = sameprob.cpu().numpy()
-                    same_p.append(sp[valid]); same_g.append((np.abs(g[1:] - g[:-1]) < 0.02)[mmb[1:]] if n > 1 else np.zeros(0, bool))
-                    if Fp is not None:
-                        Ff = torch.from_numpy(Fp[b, :n]).to(A.DEV)
-                        mmass = (p[b, :n] * Ff.float()).sum(-1)
-                        use = Ff.any(-1) & torch.from_numpy(mmb).to(A.DEV) & ~Ff.gather(1, y[b, :n].clamp(min=0)[:, None])[:, 0]
-                        if use.any(): over_p.append(mmass[use].cpu().numpy())
-                # 4音块形状误差
-                exn = ex / 8.0; gn = tg / 8.0
-                rp = torch.stack([exn[:, 1:-2] - exn[:, :-3], exn[:, 2:-1] - exn[:, :-3], exn[:, 3:] - exn[:, :-3]], -1)
-                rg = torch.stack([gn[:, 1:-2] - gn[:, :-3], gn[:, 2:-1] - gn[:, :-3], gn[:, 3:] - gn[:, :-3]], -1)
-                m4 = msk[:, 3:] if tg.shape[1] > 3 else msk[:, :0]
-                if m4.numel():
-                    shape_s += float((((rp - rg) ** 2).mean(-1) * m4).sum().cpu()); shape_n += int(m4.sum().cpu())
-    ap = np.concatenate(abs_pred); ag = np.concatenate(abs_gold); pairs = np.concatenate(ex_gold_pairs)
-    res = dict(ckpt=ckpt, step=int(ck.get('step', 0)), feat_dim=int(m.feat_dim), feat_ver=int(feat_ver), type_aware=bool(m.type_aware),
-               val_ce=ce_sum / max(tot_n, 1), val_top1=top1 / max(tot_n, 1), n=int(tot_n),
-               per_type={TN[k]: dict(n=int(type_n[k]), ce=float(type_ce[k] / max(type_n[k], 1)), top1=float(type_top[k] / max(type_n[k], 1))) for k in range(4)},
-               pred_mean_abs=float(ap.mean()), gold_mean_abs=float(ag.mean()),
-               frac_pred_center=float((ap < 1.0).mean()), frac_gold_center=float((ag < 1.0).mean()),
-               ex_mae=float(np.abs(pairs[:, 0] - pairs[:, 1]).mean()),
-               ex_mse=float(((pairs[:, 0] - pairs[:, 1]) ** 2).mean()),
-               ex_corr=float(np.corrcoef(pairs[:, 0], pairs[:, 1])[0, 1]),
-               same_col_prob=float(np.concatenate(same_p).mean()), same_col_gold=float(np.concatenate(same_g).mean()),
-               overlap_mass=float(np.concatenate(over_p).mean()) if over_p else None,
-               block_shape_mse=float(shape_s / max(shape_n, 1)))
-    return res
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ar_attn as A
+import ar_core_cal as acc
+from attn_candidates import FAMILY, FAMILIES, distribution, sampler_logits
+from clearance import actual_distances, in_hold
+from feel_metrics import TNAMES
+
+DEFAULT_SEEDS = (3000, 4000, 5000)
+
+
+def ratio(value, count):
+    return float(value / count) if count else None
+
+
+class Risk:
+    """Micro-averages over *all* rows with active Holds, including illegal gold."""
+
+    def __init__(self):
+        self.notes = self.charts = self.fallbacks = 0
+        self.rows = np.zeros(4, int)
+        self.raw = np.zeros((4, len(FAMILIES)))
+        self.sampler = np.zeros_like(self.raw)
+        self.collisions = np.zeros_like(self.raw, dtype=int)
+        self.close = np.zeros(4, int)
+
+    def add(self, types, active, hold, raw, sampler, fallbacks=0, collisions=None, chosen=None, close=None):
+        self.charts += 1
+        self.notes += len(types)
+        self.fallbacks += int(fallbacks)
+        for k in range(4):
+            rows = active & (types == k)
+            self.rows[k] += rows.sum()
+            if not rows.any():
+                continue
+            for totals, p in ((self.raw, raw), (self.sampler, sampler)):
+                contribution = (p[rows] * hold[rows]).sum(axis=0, dtype=float)
+                totals[k] += np.bincount(FAMILY, contribution, minlength=len(FAMILIES))
+            if collisions is not None:
+                bad = rows & collisions
+                self.collisions[k] += np.bincount(FAMILY[chosen[bad]], minlength=len(FAMILIES))
+                self.close[k] += (rows & close).sum()
+
+    def report(self, actual=False):
+        def summary(rows, raw, sampler, bad, close):
+            result = dict(
+                hold_rows=int(rows), raw_hold_mass=ratio(raw, rows), sampler_hold_mass=ratio(sampler, rows)
+            )
+            if actual:
+                result.update(
+                    collisions=int(bad), collision_rate=ratio(bad, rows), collisions_lt_1_5=int(close)
+                )
+            return result
+
+        total = self.rows.sum()
+        result = summary(total, self.raw.sum(), self.sampler.sum(), self.collisions.sum(), self.close.sum())
+        result.update(notes=self.notes, charts=self.charts, spacing_fallbacks=self.fallbacks)
+        result['by_type'] = {
+            name: summary(
+                self.rows[k],
+                self.raw[k].sum(),
+                self.sampler[k].sum(),
+                self.collisions[k].sum(),
+                self.close[k],
+            )
+            for k, name in enumerate(TNAMES)
+        }
+        result['by_family'] = {}
+        for k, name in enumerate(FAMILIES):
+            entry = dict(
+                raw_hold_mass=ratio(self.raw[:, k].sum(), total),
+                sampler_hold_mass=ratio(self.sampler[:, k].sum(), total),
+            )
+            if actual:
+                entry['collisions'] = int(self.collisions[:, k].sum())
+            result['by_family'][name] = entry
+        return result
+
+
+def _calibration(s, positions, calib):
+    """Replay exactly the sampler's local state with neutral, non-oracle style."""
+    local = acc.LocalState(calib.cw)
+    sk, x = s['sk'], s['history']
+    bucket = acc.style_bucket(np.zeros(6), calib.drag_bit)
+    weights = []
+    for i, row in enumerate(positions):
+        weights.append(A.calibration_weights(calib, local, bucket, row, x, sk, i))
+        if i:
+            local.push(x[i - 1], x[i], sk.same_start[i] < i)
+    return np.asarray(weights)
+
+
+@torch.no_grad()
+def teacher_metrics(model, songs, batch=2, calib=None, temp=1.0):
+    """Report general accuracy, target repairs and deployment-normalized risk."""
+    if not songs or batch < 1:
+        raise ValueError('evaluation requires charts and a positive batch size')
+    risk = Risk()
+    repaired = impossible = gold_bad = gold_x_bad = hold_repaired = 0
+    type_n = np.zeros(4, int)
+    type_ce = np.zeros(4)
+    type_hit = np.zeros(4)
+    raw_ce = raw_hit = 0.0
+    xs, gs = [], []
+    same = same_gold = overlap = shape = 0.0
+    transitions = overlap_rows = shape_rows = 0
+    for st in range(0, len(songs), batch):
+        ss = songs[st : st + batch]
+        data = A._pad_batch(ss, model)
+        logits = A.batch_logits(model, data).cpu()
+        for k, s in enumerate(ss):
+            n = len(s['y'])
+            sk = s['sk']
+            cand = sk.candidates(s['history'])
+            allowed, fallback = cand.support()
+            lg = logits[k, :n]
+            support = torch.from_numpy(allowed)
+            weights = (
+                None if calib is None else torch.as_tensor(_calibration(s, cand.pos, calib), dtype=lg.dtype)
+            )
+            raw = lg.softmax(-1).numpy()
+            p = distribution(lg, support, temp, weights).numpy()
+            risk.add(sk.t, cand.count > 0, cand.hold, raw, p, fallback.sum())
+            y = torch.from_numpy(s['y'])
+            valid = s['y'] >= 0
+            impossible += int((~valid).sum())
+            repaired += int((valid & (s['y'] != s['preferred'])).sum())
+            prior_hits = cand.hold[np.arange(n), s['preferred']]
+            gold_bad += int(prior_hits.sum())
+            hold_repaired += int((prior_hits & valid).sum())
+            if cand.hold[np.flatnonzero(valid), s['y'][valid]].any():
+                raise ValueError('unsafe supervised target after repair')
+            gold_x_bad += int(
+                in_hold(
+                    actual_distances(s['xg'], sk.b, sk.t, s['chart'].get('tail'), history=s['history']),
+                    sk.rules.hold_clear,
+                ).sum()
+            )
+            # Accuracy is always uncalibrated at T=1, independent of rollout knobs.
+            masked = sampler_logits(lg, support)
+            ce = F.cross_entropy(masked, y, ignore_index=-1, reduction='none').numpy()
+            hit = (masked.argmax(-1) == y).numpy()
+            raw_ce += float(F.cross_entropy(lg, y, ignore_index=-1, reduction='sum'))
+            raw_hit += int((lg.argmax(-1) == y).sum())
+            for j in range(4):
+                use = (sk.t == j) & valid
+                type_n[j] += use.sum()
+                type_ce[j] += ce[use].sum(dtype=float)
+                type_hit[j] += hit[use].sum()
+
+            pos = cand.pos
+            ex = (p * np.nan_to_num(pos)).sum(axis=1)
+            gold = s['xg']
+            xs.append(ex)
+            gs.append(gold)
+            transitions += n - 1
+            same += (p[1:] * (np.abs(pos[1:] - s['history'][:-1, None]) < 0.02)).sum(dtype=float)
+            same_gold += (np.abs(np.diff(gold)) < 0.02).sum()
+            forbidden = cand.same | cand.hold
+            overlap += (raw * forbidden).sum(dtype=float)
+            overlap_rows += forbidden.any(axis=1).sum()
+            if n >= 4:
+                errors = np.lib.stride_tricks.sliding_window_view((ex - gold) / 8, 4)
+                shape += ((errors[:, 1:] - errors[:, :1]) ** 2).mean(axis=1).sum()
+                shape_rows += n - 3
+
+    x, g = np.concatenate(xs), np.concatenate(gs)
+    r = risk.report()
+    count = type_n.sum()
+    ce = ratio(type_ce.sum(), count)
+    top = ratio(type_hit.sum(), count)
+    return dict(
+        ce=ce,
+        top1=top,
+        val_ce=ce,
+        val_top1=top,
+        raw_ce=ratio(raw_ce, count),
+        raw_top1=ratio(raw_hit, count),
+        n=risk.notes,
+        supervised=int(count),
+        repaired_targets=repaired,
+        unsatisfiable_targets=impossible,
+        illegal_gold_tokens=gold_bad,
+        illegal_gold_positions=gold_x_bad,
+        repaired_hold_targets=hold_repaired,
+        hold_rows=r['hold_rows'],
+        hold_mass=r['sampler_hold_mass'],
+        raw_hold_mass=r['raw_hold_mass'],
+        sampler_hold_mass=r['sampler_hold_mass'],
+        teacher=r,
+        overlap_mass=ratio(overlap, overlap_rows),
+        per_type={
+            name: dict(
+                n=int(type_n[j]),
+                ce=ratio(type_ce[j], type_n[j]),
+                top1=ratio(type_hit[j], type_n[j]),
+                **r['by_type'][name],
+            )
+            for j, name in enumerate(TNAMES)
+        },
+        pred_mean_abs=float(np.abs(x).mean()),
+        gold_mean_abs=float(np.abs(g).mean()),
+        frac_pred_center=float((np.abs(x) < 1).mean()),
+        frac_gold_center=float((np.abs(g) < 1).mean()),
+        ex_mae=float(np.abs(x - g).mean()),
+        ex_mse=float(((x - g) ** 2).mean()),
+        ex_corr=float(np.corrcoef(x, g)[0, 1]) if x.std() and g.std() else None,
+        same_col_prob=ratio(same, transitions),
+        same_col_gold=ratio(same_gold, transitions),
+        block_shape_mse=ratio(shape, shape_rows),
+    )
+
+
+@torch.no_grad()
+def rollout_metrics(model, ck, songs, seeds=DEFAULT_SEEDS, hard_hold=False, calib=None, temp=1.0):
+    """Run actual autoregressive draws, using no validation x or oracle style."""
+    if not seeds or any(seed < 0 for seed in seeds) or len(set(seeds)) != len(seeds) or not songs:
+        raise ValueError('rollout requires charts and distinct seeds')
+    total = Risk()
+    runs = []
+    for seed in seeds:
+        run = Risk()
+        for ci, s in enumerate(songs):
+            sk = s['sk']
+            tail = s['chart'].get('tail')
+            # Disjoint random streams per chart and seed.
+            stream = int(np.random.SeedSequence([seed, ci]).generate_state(1)[0])
+            x, trace = A.sample_chart_attn(
+                model,
+                dict(ck, rules=asdict(sk.rules)),
+                sk.b,
+                sk.t,
+                seed=stream,
+                tail=tail,
+                hard_hold=hard_hold,
+                return_trace=True,
+                calib=calib,
+                temp=temp,
+            )
+            cand = sk.candidates(x)
+            distance = actual_distances(x, sk.b, sk.t, tail)
+            bad = in_hold(distance, sk.rules.hold_clear)
+            for risk in (run, total):
+                risk.add(
+                    sk.t,
+                    cand.count > 0,
+                    cand.hold,
+                    trace['raw'],
+                    trace['sampler'],
+                    trace['spacing_fallbacks'],
+                    bad,
+                    trace['chosen'],
+                    in_hold(distance, 1.5),
+                )
+        runs.append(dict(seed=seed, **run.report(actual=True)))
+    return dict(hard_hold=hard_hold, seeds=list(seeds), per_seed=runs, **total.report(actual=True))
+
+
+def evaluate_model(model, ck, songs, batch=2, seeds=(), hard_hold=False, calib=None, temp=1.0):
+    was_training = model.training
+    model.eval()
+    try:
+        result = teacher_metrics(model, songs, batch, calib, temp)
+        if seeds:
+            result['rollout'] = rollout_metrics(model, ck, songs, seeds, hard_hold, calib, temp)
+        return result
+    finally:
+        model.train(was_training)
+
+
+def evaluate(
+    ckpt,
+    batch=2,
+    limit=None,
+    *,
+    seeds=DEFAULT_SEEDS,
+    hard_hold=False,
+    calib=None,
+    temp=1.0,
+    csv=None,
+    manifest=None,
+    hold_clear=None,
+):
+    model, ck = A.load_attn(ckpt)
+    rules = A.checkpoint_rules(ck, hold_clear)
+    charts = A.validation_charts(csv, manifest, limit)
+    songs = [
+        A.song_features(c, feat_ver=model.feat_ver, use_sec=model.feat_dim > A.BASE_F_DIM, rules=rules)
+        for c in charts
+    ]
+    return dict(
+        ckpt=str(ckpt),
+        step=int(ck.get('step', 0)),
+        feat_dim=model.feat_dim,
+        feat_ver=model.feat_ver,
+        candidate_scorer=model.scorer is not None,
+        type_aware=model.type_aware,
+        rules=asdict(rules),
+        validation_charts=len(songs),
+        validation_songs=len({c['file'] for c in charts}),
+        limit=limit,
+        temperature=temp,
+        calibration=calib.name if calib else None,
+        **evaluate_model(model, ck, songs, batch, seeds, hard_hold, calib, temp),
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('checkpoints', nargs='+')
+    parser.add_argument('--seeds', nargs='+', type=int, default=DEFAULT_SEEDS)
+    parser.add_argument('--teacher-only', action='store_true')
+    parser.add_argument('--hard-hold', action='store_true', help='diagnose deployment masking')
+    parser.add_argument('--hold-clear', type=float)
+    parser.add_argument('--csv')
+    parser.add_argument('--manifest')
+    parser.add_argument('--calib')
+    parser.add_argument('--temp', type=float, default=1.0)
+    parser.add_argument('--threads', type=int, default=2)
+    parser.add_argument('--batch', type=int, default=2)
+    parser.add_argument('--limit', type=int, help='explicitly restrict to the shortest N validation charts')
+    parser.add_argument('--out', type=Path)
+    args = parser.parse_args()
+    torch.set_num_threads(args.threads)
+    calib = A.load_calibration(args.calib)
+    results = [
+        evaluate(
+            path,
+            args.batch,
+            args.limit,
+            seeds=() if args.teacher_only else args.seeds,
+            hard_hold=args.hard_hold,
+            calib=calib,
+            temp=args.temp,
+            csv=args.csv,
+            manifest=args.manifest,
+            hold_clear=args.hold_clear,
+        )
+        for path in args.checkpoints
+    ]
+    report = json.dumps(results if len(results) > 1 else results[0], indent=2, allow_nan=False)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(report + '\n', encoding='utf-8')
+    else:
+        print(report)
+
 
 if __name__ == '__main__':
-    for p in sys.argv[1:]:
-        r = evaluate(p, limit=os.environ.get('EVAL_LIMIT'))
-        print(json.dumps(r, ensure_ascii=False, indent=2))
+    main()

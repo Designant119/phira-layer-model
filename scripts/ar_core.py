@@ -10,8 +10,11 @@
 import os, sys, time, numpy as np, pandas as pd, torch, torch.nn as nn
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import diff_core as dc
-from diff_core import L, C, HW, NB, SB, COND_DIM, chunk_cond, rhythm_feats, ctx_feats
-from feel_metrics import song_traits, song_traits8
+import training_state as training
+from pathlib import Path
+import hashlib
+from diff_core import L, C, HW, NB as NB, SB, COND_DIM, chunk_cond, rhythm_feats, ctx_feats
+from feel_metrics import frozen_split, song_traits, song_traits8
 
 DEV = torch.device(os.environ.get('AR_DEVICE') or ('cuda' if torch.cuda.is_available() else 'cpu'))   # 有卡用卡, 无卡回 CPU; AR_DEVICE=cpu 可强制 CPU
 
@@ -111,13 +114,20 @@ class ARModel(nn.Module):
         return self.mlp[2 * self.n_layers](h).reshape(B, L, V)
 
 
+def chart_csv():
+    """Prefer a locally rebuilt CSV, falling back to the tracked frozen corpus."""
+    local = Path(dc.W, 'step3_notes_dedup.csv')
+    return local if local.is_file() else Path(dc.W, 'step3_notes_dedup_v2.csv')
+
+
 def build_ar_data(n_ref=N_REF):
-    """训练块 + token 标签 + 同节奏先例位置。曲风归一化沿用 diff_chunks.npz。只用训练曲。"""
-    W = dc.W
-    z = np.load(os.path.join(W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd, style_table = z['mu'], z['sd'], z['style_table']
-    charts = dc.load_charts(os.path.join(W, 'step3_notes_dedup.csv'))
-    for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
-    tr, te = dc.split_songs([c['file'] for c in charts])
+    """训练块 + token 标签 + 同节奏先例位置。曲风归一化只用训练曲。"""
+    charts = dc.load_charts(chart_csv())
+    tr, _, _ = split3(c['file'] for c in charts)
+    style_table = [(c['file'], c['diff'], song_traits(c['x'], c['b'], c['t']).tolist())
+                   for c in charts if c['file'] in tr]
+    styles = np.array([row[2] for row in style_table])
+    mu, sd = styles.mean(0), styles.std(0) + 1e-6
     X, Cd, Vd, Y, RX, RK = [], [], [], [], [], []
     for c in charts:
         if c['file'] not in tr: continue
@@ -152,13 +162,13 @@ def train_ar(steps=30000, B=48, lr=1e-3, hidden=512, seed=0, out=None, log_every
     Xt, Ct, Vt, Yt, RXt, RKt = (torch.from_numpy(a) for a in (X, Cd, Vd, Y, RX, RK))
     model = ARModel(hidden); ema = ARModel(hidden); ema.load_state_dict(model.state_dict())
     for p in ema.parameters(): p.requires_grad_(False)
-    opt = torch.optim.Adam(model.parameters(), lr=lr); lossf = nn.CrossEntropyLoss()
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min) if lr_min > 0 else None
     t0 = time.time(); run = acc = 0.0
     for step in range(1, steps + 1):
         idx = torch.from_numpy(np.random.randint(0, N, B)).to(DEV); y = Yt[idx]; valid = (y >= 0).float(); xr = Xt[idx] * valid
         logits = model(Ct[idx], y, xr, valid, RXt[idx], RKt[idx])
-        loss = lossf(logits.reshape(-1, V), y.clamp(min=0).reshape(-1))
+        loss = nn.functional.cross_entropy(logits.reshape(-1, V), y.reshape(-1), ignore_index=-1)
         opt.zero_grad(); loss.backward(); opt.step()
         if sched is not None: sched.step()
         with torch.no_grad():
@@ -210,44 +220,56 @@ def sample_chart_ar(model, b, t, style, rng, temp=1.0):
 
 
 # ============ v5: 防过拟合重训 (镜像增强 + dropout + 权重衰减 + 按验证集选检查点) ============
-def split3(songs):
-    """曲级三分: 测试 = seed42 前 20% (与 diff_core.split_songs 完全一致); 其余里按 seed7 取 15% 作验证, 剩下为训练"""
-    songs = sorted(set(songs)); rng = np.random.RandomState(42); rng.shuffle(songs)
-    k = max(1, len(songs) // 5); te = set(songs[:k]); rest = songs[k:]
-    r2 = np.random.RandomState(7); r2.shuffle(rest); kv = max(1, int(len(rest) * 0.15))
-    return set(rest[kv:]), set(rest[:kv]), te
+def split3(songs, manifest=None):
+    """Preserve the frozen validation/test cohorts. New files only join training."""
+    songs = set(songs)
+    _, val, test = frozen_split(manifest)
+    return songs - (val | test), songs & val, songs & test
 
 
 def build_chunks(parts=('train',), mirror=False, cache=None, style8=False, diffs=None):
-    """曲级三分后取块。mirror=True 时每张谱加一份左右镜像 (x→-x, 同拍内重新升序, 节奏不变)。
-    曲风: style8=False 用 6 维, 归一化沿用 diff_chunks.npz; style8=True 用 8 维 (6 维 + drag 步长中位 + drag 同列率),
+    """曲级三分后取块。mirror=True 时每张谱加一份左右镜像 (x→-x, 保持骨架顺序, 节奏不变)。
+    曲风: style8=False 用 6 维, 归一化只用训练曲; style8=True 用 8 维 (6 维 + drag 步长中位 + drag 同列率),
     归一化参数与缺失填充值由训练曲估计并随缓存保存。
     返回 (X, Cd, Vd, Y, RX, RK, mu, sd, style_table, fill, msb); msb = 每块所属曲子的每拍毫秒数 (音频表 bpm, 没有则 nan)。"""
     W = dc.W
+    from feel_metrics import _FROZEN_SPLIT
+    # Invalidate old caches built with different split/style/order conventions.
+    audio = Path(W, 'tmp', 'audio_map_final.csv')
+    fingerprint = hashlib.sha256(repr(('skeleton-v2', parts, mirror, style8, diffs, L, C, HW, N_REF)).encode())
+    for path in (Path(_FROZEN_SPLIT), chart_csv(), audio):
+        if path != audio or path.exists():
+            fingerprint.update(path.read_bytes())
+    key = fingerprint.hexdigest()
     if cache and os.path.exists(cache):
-        z = np.load(cache, allow_pickle=True)
-        return tuple(z[q] for q in ['X', 'Cd', 'Vd', 'Y', 'RX', 'RK', 'mu', 'sd']) + (z['style_table'], z['fill'] if 'fill' in z.files else np.array([np.nan, np.nan]),
-                                                                                       z['msb'] if 'msb' in z.files else np.full(len(z['X']), np.nan))
-    z = np.load(os.path.join(W, 'tmp', 'diff_chunks.npz'), allow_pickle=True); mu, sd = z['mu'], z['sd']
-    charts = dc.load_charts(os.path.join(W, 'step3_notes_dedup.csv'))
+        with np.load(cache, allow_pickle=True) as z:
+            if z.get('key') == key:
+                return tuple(z[q] for q in ['X', 'Cd', 'Vd', 'Y', 'RX', 'RK', 'mu', 'sd', 'style_table', 'fill', 'msb'])
+    charts = dc.load_charts(chart_csv())
     if diffs: charts = [c for c in charts if c['diff'] in diffs]      # 只取指定难度 (如只训 IN)
-    for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
     trc, va, te = split3([c['file'] for c in charts]); part = dict(train=trc, val=va, test=te)
     fill = np.array([np.nan, np.nan])
+    if not trc:
+        raise ValueError('no training charts for style normalization')
     if style8:   # 8 维曲风的归一化参数只由训练曲估计; 没有连续 drag 的谱, 两维取训练曲中位数
         S8 = np.array([song_traits8(c['x'], c['b'], c['t'], fill) for c in charts if c['file'] in trc])
-        fill = np.array([np.nanmedian(S8[:, 6]), np.nanmedian(S8[:, 7])])
+        # A difficulty subset can contain no consecutive Drags at all.
+        fill = np.array([np.nanmedian(col) if np.isfinite(col).any() else 0. for col in S8[:, 6:].T])
         S8 = np.array([song_traits8(c['x'], c['b'], c['t'], fill) for c in charts if c['file'] in trc]); mu, sd = S8.mean(0), S8.std(0) + 1e-6
+    else:
+        styles = np.array([song_traits(c['x'], c['b'], c['t']) for c in charts if c['file'] in trc])
+        mu, sd = styles.mean(0), styles.std(0) + 1e-6
     trait = (lambda x, b, t: song_traits8(x, b, t, fill)) if style8 else song_traits
-    am = pd.read_csv(os.path.join(W, 'tmp', 'audio_map_final.csv')).set_index('file')['bpm']      # 曲名 -> bpm (msb 用)
+    am = pd.read_csv(audio).set_index('file')['bpm'] if audio.exists() else pd.Series(dtype=float)      # 曲名 -> bpm (msb 用)
     X, Cd, Vd, Y, RX, RK, style_table, MSB = [], [], [], [], [], [], [], []
     for c in charts:
         for p_ in parts:
             if c['file'] not in part[p_]: continue
-            style_table.append((c['file'], c['diff'], trait(c['x'], c['b'], c['t']).tolist()))
-            variants = [(c['x'], c['b'], c['t'])] + ([dc.order(-c['x'], c['b'], c['t'])] if mirror else [])
+            if p_ == 'train':
+                style_table.append((c['file'], c['diff'], trait(c['x'], c['b'], c['t']).tolist()))
+            variants = [(c['x'], c['b'], c['t'])] + ([(-c['x'], c['b'], c['t'])] if mirror else [])
             for xv, bv, tv in variants:
-                RF = rhythm_feats(bv, tv); CF = ctx_feats(xv, bv, tv); st = (trait(xv, bv, tv) - mu) / sd
+                RF = rhythm_feats(bv, tv); CF = ctx_feats(xv, bv, tv); st = (trait(xv, bv, tv) - mu) / sd if p_ == 'train' else np.zeros_like(mu)
                 refs = rhythm_refs(bv, tv); n = len(xv)
                 for s in range(0, n, L // 2):
                     m = min(L, n - s); xx = np.zeros(L, np.float32); vv = np.zeros(L, np.float32); xx[:m] = xv[s:s + m] / 8.0; vv[:m] = 1.0
@@ -262,19 +284,19 @@ def build_chunks(parts=('train',), mirror=False, cache=None, style8=False, diffs
                     Y.append(encode_chunk(xv[s:s + m], ctx_x, ctx_ok, rx * 8.0, rk > 0.5))
     out = (np.array(X), np.array(Cd), np.array(Vd), np.array(Y), np.array(RX), np.array(RK), mu, sd, style_table)
     if cache:
-        np.savez(cache, X=out[0], Cd=out[1], Vd=out[2], Y=out[3], RX=out[4], RK=out[5], mu=mu, sd=sd, fill=fill, msb=np.array(MSB, np.float32),
+        Path(cache).parent.mkdir(parents=True, exist_ok=True)
+        np.savez(cache, key=key, X=out[0], Cd=out[1], Vd=out[2], Y=out[3], RX=out[4], RK=out[5], mu=mu, sd=sd, fill=fill, msb=np.array(MSB, np.float32),
                  style_table=np.array(style_table, dtype=object))
     return out + (fill, np.array(MSB, np.float32))
 
 
 def style_table_full(style8=False, fill=(np.nan, np.nan)):
-    """采样用曲风表: 训练曲 + 验证曲的全部谱, 顺序与 diff_core.build_dataset 的表一致 (测试曲不进)。
+    """采样用曲风表: 仅训练曲的全部谱, 顺序与 diff_core.build_dataset 的表一致 (测试曲不进)。
     style8=True 时用 build_chunks 估出的 8 维归一化参数 (传入 fill)。"""
-    charts = dc.load_charts(os.path.join(dc.W, 'step3_notes_dedup.csv'))
-    for c in charts: c['x'], c['b'], c['t'] = dc.order(c['x'], c['b'], c['t'])
+    charts = dc.load_charts(chart_csv())
     trc, va, te = split3([c['file'] for c in charts])
     trait = (lambda x, b, t: song_traits8(x, b, t, fill)) if style8 else song_traits
-    return [(c['file'], c['diff'], trait(c['x'], c['b'], c['t']).tolist()) for c in charts if c['file'] in trc or c['file'] in va]
+    return [(c['file'], c['diff'], trait(c['x'], c['b'], c['t']).tolist()) for c in charts if c['file'] in trc]
 
 
 def eval_chunks(model, D, batch=256):
@@ -302,50 +324,70 @@ def eval_chunks(model, D, batch=256):
 def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, mirror=True, hidden=512, seed=0,
                  out=None, eval_every=1000, log_every=250, style8=False, n_layers=2, threads=2, diffs=None, resume=None):
     """v5/v6 训练: 镜像增强 + dropout + AdamW 权重衰减; 每 eval_every 步在验证曲的块上评估 EMA 权重, 只存验证 CE 最低的检查点。
-    style8=True (v6): 曲风 8 维 (6 维 + drag 步长中位 + drag 同列率); 检查点记 n_style / fill, 采样曲风表 = 训练曲 + 验证曲。
+    style8=True (v6): 曲风 8 维 (6 维 + drag 步长中位 + drag 同列率); 检查点记 n_style / fill, 采样曲风表 = 仅训练曲。
     n_layers: ARModel 隐层数 (2 = 旧结构, 记入检查点); threads: torch 线程数。"""
+    ck0 = training.read_resume(resume, steps)
+    start_step = int(ck0['step']) if ck0 else 0
+    config = dict(B=B, dropout=dropout, mirror=mirror, style8=style8, diffs=diffs, lr=lr, lr_min=lr_min,
+                  wd=wd, hidden=hidden, n_layers=n_layers, eval_every=eval_every, threads=threads)
+    if min(B, log_every, eval_every, threads) <= 0:
+        raise ValueError('batch size, threads and logging intervals must be positive')
     torch.set_num_threads(threads); torch.manual_seed(seed); np.random.seed(seed)
     print(f"设备: {DEV}" + (f" ({torch.cuda.get_device_name(0)})" if DEV.type == 'cuda' else ''), flush=True)
     tag = 'v6' if style8 else 'v5'; n_style = 8 if style8 else SB
     if diffs: tag += '_' + ''.join(sorted(diffs))        # 只训指定难度时用独立缓存, 不覆盖全量缓存
-    out = out or os.path.join(dc.W, 'models', f'ar_{tag}.pt')
+    out = str(out or os.path.join(dc.W, 'models', f'ar_{tag}.pt'))
     sfx = '' if (L == 16 and C == 12 and HW == 64 and N_REF == 4) else f'_L{L}_C{C}_H{HW}_R{N_REF}'
     Dtr = build_chunks(('train',), mirror, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}{sfx}_train{int(mirror)}.npz'), style8=style8, diffs=diffs)
     Dva = build_chunks(('val',), False, cache=os.path.join(dc.W, 'tmp', f'ar_chunks_{tag}{sfx}_val.npz'), style8=style8, diffs=diffs)
-    table = style_table_full(style8, Dtr[9])     # 采样用曲风表: 训练曲 + 验证曲, 顺序同 v3 的表 (测试曲不进)
+    if not len(Dva[0]):
+        raise ValueError('no frozen validation charts for selected difficulties')
+    table = Dtr[8]  # only training styles in the selected difficulties
     print(f"训练块 {len(Dtr[0])} (镜像={mirror}), 验证块 {len(Dva[0])}, 曲风 {n_style} 维, 采样曲风表 {len(table)} 条; dropout {dropout}, wd {wd}"
           + (f"; drag 缺失填充值 {np.round(Dtr[9], 3).tolist()}" if style8 else ''), flush=True)
     Xt, Ct, Vt, Yt, RXt, RKt = (torch.from_numpy(a).to(DEV) for a in Dtr[:6]); N = len(Xt)
     model = ARModel(hidden, N_REF, dropout, n_style, n_layers).to(DEV); ema = ARModel(hidden, N_REF, dropout, n_style, n_layers).to(DEV); ema.load_state_dict(model.state_dict())
     for p in ema.parameters(): p.requires_grad_(False)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd); lossf = nn.CrossEntropyLoss()
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr_min)
     best = (float('inf'), 0); t0 = time.time(); run = acc = 0.0; last = (float('nan'), float('nan')); ev = dict(ce=float('nan'), top1=float('nan'), mate=float('nan'))
-    start_step = 0
-    if resume and os.path.exists(resume):
-        ck0 = torch.load(resume, map_location='cpu', weights_only=False)
-        model.load_state_dict(ck0['state']); ema.load_state_dict(ck0['ema']); start_step = int(ck0.get('step', 0)); best = (float('inf'), start_step)
-        for _ in range(start_step): sched.step()      # 跳过已跑步数的学习率
-        print(f'续跑: 从 {resume} 载入 step {start_step} (val CE {ck0.get("val", {}).get("ce", float("nan")):.3f}) 继续到 {steps} 步', flush=True)
+    config.update(csv=hashlib.sha256(chart_csv().read_bytes()).hexdigest(),
+                  split=tuple(sorted(fs) for fs in frozen_split()),
+                  layout=(L, C, HW, N_REF))
+    if ck0:
+        model.load_state_dict(ck0['state'])
+        ema.load_state_dict(ck0['ema'])
+        if 'training' in ck0:
+            sched, best = training.restore_training(ck0['training'], opt, sched, steps, start_step, config)
+        else:
+            best = (ck0.get('val', {}).get('ce', float('inf')), start_step)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps - start_step, eta_min=lr_min)
+    count = 0
     for step in range(start_step + 1, steps + 1):
         idx = torch.from_numpy(np.random.randint(0, N, B)).to(DEV); y = Yt[idx]; valid = (y >= 0).float(); xr = Xt[idx] * valid
         logits = model(Ct[idx], y, xr, valid, RXt[idx], RKt[idx])
-        loss = lossf(logits.reshape(-1, V), y.clamp(min=0).reshape(-1))
+        loss = nn.functional.cross_entropy(logits.reshape(-1, V), y.reshape(-1), ignore_index=-1)
         opt.zero_grad(); loss.backward(); opt.step(); sched.step()
         with torch.no_grad():
             for pe, pm in zip(ema.parameters(), model.parameters()): pe.mul_(0.999).add_(pm, alpha=0.001)
         run += loss.item(); acc += float(((logits.argmax(-1) == y) & (y >= 0)).sum()) / max(float(valid.sum()), 1)
-        if step % log_every == 0:
-            last = (run / log_every, acc / log_every); print(f"step {step} 训练 CE {last[0]:.3f} top1 {last[1]:.3f}  {(time.time()-t0)/step*1000:.0f} ms/step", flush=True); run = acc = 0.0
+        count += 1
+        if step % log_every == 0 or step == steps or step % eval_every == 0:
+            last = (run / count, acc / count); count = 0; print(f"step {step} 训练 CE {last[0]:.3f} top1 {last[1]:.3f}  {(time.time()-t0)/step*1000:.0f} ms/step", flush=True); run = acc = 0.0
         if step % eval_every == 0 or step == steps:
             ev = eval_chunks(ema, Dva)
             print(f"  >> step {step} 验证 (EMA): CE {ev['ce']:.3f}  top1 {ev['top1']:.3f}  同押位置±1 {ev['mate']:.3f}   | 训练 CE {last[0]:.3f} top1 {last[1]:.3f}", flush=True)
             ck = dict(state=model.state_dict(), ema=ema.state_dict(), hidden=hidden, n_ref=N_REF, dropout=dropout, n_style=n_style, n_layers=n_layers, step=step, val=ev,
                       mu=Dtr[6], sd=Dtr[7], fill=Dtr[9], style_table=table, mirror=mirror)
-            if ev['ce'] < best[0]: best = (ev['ce'], step); torch.save(ck, out)
-    torch.save(ck, out + '.last.pt')
+            improved = ev['ce'] < best[0]
+            if improved:
+                best = (ev['ce'], step)
+            ck['training'] = training.optimizer_state(opt, sched, best, config)
+            if improved:
+                training.atomic_save(ck, out)
+            training.atomic_save(ck, out + '.last.pt')
     print(f"最佳验证 CE {best[0]:.3f} @ step {best[1]} → {out}; 末步另存 {out}.last.pt; 用时 {time.time()-t0:.0f}s", flush=True)
-    return out
+    return out if Path(out).is_file() else out + '.last.pt'
 
 
 # ============ v7: 把两条解码规则训进模型 (unlikelihood 惩罚) ============
@@ -356,7 +398,7 @@ def train_ar_v4(steps=30000, B=64, lr=1e-3, lr_min=1e-4, wd=1e-2, dropout=0.25, 
 # 用 unlikelihood 惩罚 (对禁带内的概率质量加 −log(1 − 质量)), 模型才会自己学会认出上下文并压低这些 token。
 def token_positions_batch(X, Cd, RX):
     """批量的「每个 token 解析出的位置」(格)。X [B,L] (/8), Cd [B,COND_DIM], RX [B,L,N_REF] (/8) → [B,L,V]。无效 token = nan"""
-    B, _ = X.shape; P = np.full((B, L, V), np.nan, np.float32); x8 = X * 8.0; ar = np.arange(L)
+    B, _ = X.shape; P = np.full((B, L, V), np.nan, np.float32); x8 = X * 8.0
     ctx_x = Cd[:, L * 8: L * 8 + C * 8].reshape(B, C, 8)[:, :, 0] * 8.0
     P[:, :, CTX0: CTX0 + C] = ctx_x[:, None, :]
     for k in range(1, N_LAG + 1):
@@ -413,7 +455,7 @@ def forbidden_mass(model, D, n=2000, seed=0, near_ms=230.0, batch=128):
     """teacher forcing 下, 模型落在两条禁带里的概率质量 (有禁带的步上的平均)。D 的 cond 宽度须与模型一致 (曲风维数)。"""
     X, Cd, Vd, Y, RX, RK, MSB = (np.asarray(a) for a in (D[0], D[1], D[2], D[3], D[4], D[5], D[10]))
     rs = np.random.RandomState(seed); idx = rs.choice(len(X), min(n, len(X)), replace=False)
-    m1 = []; m2 = []; f1n = 0; f2n = 0; tot = 0; b1 = []; b2 = []
+    m1 = []; m2 = []; f1n = 0; f2n = 0; tot = 0
     model.eval()
     with torch.no_grad():
         for s in range(0, len(idx), batch):
