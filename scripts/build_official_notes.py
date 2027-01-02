@@ -4,7 +4,8 @@
 
 口径：
   * 直接读 charts_by_song.zip 里的官方 EZ/HD/IN/AT/SP JSON
-  * beat = time / 32；Hold 尾拍 = (time + holdTime) / 32
+  * 各线按本线 BPM 换算到全谱参考 BPM：beat = time / 32 * (reference_bpm / line_bpm)
+    Hold 尾拍用 time + holdTime 同样换算。位置和旋转仍按原线 tick 插值。
   * x = 判定时刻的屏幕横坐标格位（不是裸 positionX）：
       - 判别线中心按 judgeLineMoveEvents 线性插值；旋转角按 judgeLineRotateEvents 线性插值
       - formatVersion=3：move 的 start/end 是水平位置（0~1 归一化屏宽，左下原点），
@@ -17,7 +18,7 @@
       - x_cell = 16*(line_x_norm - 0.5) + positionX * 0.9 * cos(theta)
     （此口径与旧 chartimg 原图提取的 x 做过逐音核对：全量 IN v3 谱中位误差 0.009 格，
      97.5% 误差 <1 格）
-  * 同一张谱里 time/投影后屏幕 x/type/holdTime 完全相同的重复事件只保留一份
+  * 同一张谱里对齐后的拍点/投影后屏幕 x/type/Hold 尾拍相同的重复事件只保留一份
     （官方 RPE 常见 notesAbove 与 notesBelow 或重叠判定线重复同一事件；
      不同判定线投影到不同屏幕 x 的音符即使原始 time/positionX/type 相同也保留，
      例如多条平移/旋转判定线同拍的对称多押）
@@ -199,17 +200,23 @@ def _max_abs_rot_deg(curve, t0, t1):
     return mx
 
 
-def parse_rpe(d):
-    """RPE dict -> 去重后的音符列表 [(beat, type, x, tail_beat)]。
+def _line_bpm(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        bpm = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return bpm if math.isfinite(bpm) and bpm > 0 else None
 
-    x 是判定时刻的屏幕横向格位（含判定线中心移动与旋转投影），不是裸 positionX。
-    """
+
+def _project_notes(d):
+    """在各自判定线的原始 tick 域完成插值和筛选，暂不跨线排序或去重。"""
     fmt = int(d.get('formatVersion', 3) or 3)
-    rows = []
-    seen = set()
     for jl in d.get('judgeLineList', []) or []:
         if not isinstance(jl, dict):
             continue
+        bpm = _line_bpm(jl.get('bpm'))
         mv = _prep_curve(jl.get('judgeLineMoveEvents'), fmt, decode_x=True)
         rt = _prep_curve(jl.get('judgeLineRotateEvents'), fmt, decode_x=False)
         for side in ('notesAbove', 'notesBelow'):
@@ -235,15 +242,32 @@ def parse_rpe(d):
                 x = _screen_x_cells(line_x, theta, pos)
                 if not in_bounds(x):
                     continue
-                # 同一谱内同一屏幕位置/拍点/类型/时长的重复事件（上下列表/重叠判定线）去重；
-                # 键里必须带屏幕 x：不同判定线上 raw positionX 相同但投影 x 不同的音要保留
-                key = (round(tick, 4), round(x, 4), typ_raw, round(hold, 4))
-                if key in seen:
-                    continue
-                seen.add(key)
-                beat = tick / 32.0
-                tail = (tick + hold) / 32.0 if typ == 'Hold' and hold > 0 else float('nan')
-                rows.append((beat, typ, x, tail))
+                yield bpm, tick, typ, x, hold
+
+
+def parse_rpe_with_timing(d):
+    """返回对齐后的音符和计时元数据。按筛选后、去重前的音符数选主 BPM，同票取较小者。"""
+    notes = list(_project_notes(d))
+    counts = collections.Counter(n[0] for n in notes)
+    missing = counts.pop(None, 0)
+    ref = min(counts, key=lambda bpm: (-counts[bpm], bpm), default=None)
+    timing = {
+        'reference_bpm': ref,
+        'bpm_note_counts': {str(bpm): counts[bpm] for bpm in sorted(counts)},
+        'notes_without_bpm': missing,
+    }
+    rows = []
+    seen = set()
+    for bpm, tick, typ, x, hold in notes:
+        # 无有效 BPM 的线保留原拍点，不参与主 BPM 投票。
+        scale = ref / bpm if bpm is not None else 1.0
+        beat = (tick / 32.0) * scale
+        tail = ((tick + hold) / 32.0) * scale if typ == 'Hold' and hold > 0 else None
+        key = (round(beat, 6), round(x, 4), typ, round(tail, 6) if tail is not None else None)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append((beat, typ, x, tail if tail is not None else float('nan')))
     # 同一拍若有多个音，multi 仅作兼容列（v4 特征不用它）
     beat_counts = collections.Counter(round(r[0], 6) for r in rows)
     rows.sort(key=lambda z: (z[0], z[1] != 'Hold', z[1]))
@@ -256,7 +280,12 @@ def parse_rpe(d):
             'beat': beat,
             'tail_beat': tail,
         })
-    return out
+    return out, timing
+
+
+def parse_rpe(d):
+    """RPE dict -> 去重后的音符列表，保留原调用接口。"""
+    return parse_rpe_with_timing(d)[0]
 
 
 def main():
@@ -298,7 +327,7 @@ def main():
             print(f'跳过坏文件 {name}: {e}', flush=True)
             continue
         fmt = int(d.get('formatVersion', 3) or 3)
-        notes = parse_rpe(d)
+        notes, timing = parse_rpe_with_timing(d)
         if not notes:
             print(f'跳过空谱 {name}', flush=True)
             continue
@@ -309,6 +338,7 @@ def main():
         info.append({
             'chart_id': chart_key, 'diff': diff, 'file': file_name,
             'mapping': how, 'formatVersion': fmt, 'n_notes': len(notes),
+            **timing,
             'counts': dict(collections.Counter(n['type'] for n in notes)),
             'beat_min': min(n['beat'] for n in notes),
             'beat_max': max(n['beat'] for n in notes),
@@ -329,6 +359,14 @@ def main():
         'by_format_version': {str(k): int(v) for k, v in sorted(fmt_counts.items())},
         'x_min': float(df['x'].min()), 'x_max': float(df['x'].max()),
         'beat_min': float(df['beat'].min()), 'beat_max': float(df['beat'].max()),
+        'timing': {
+            'reference_bpm': 'Most notes per valid line BPM after geometry filters, before deduplication. Lowest BPM wins ties.',
+            'beat': '(time / 32) * (reference_bpm / line_bpm)',
+            'tail_beat': '((time + holdTime) / 32) * (reference_bpm / line_bpm) for positive Holds',
+            'seconds': 'beat * 60 / reference_bpm = (time / 32) * 60 / line_bpm, excluding chart offset',
+            'fallback': 'Missing or invalid BPM keeps local beats and is counted in notes_without_bpm. If no valid BPM remains, reference_bpm is null.',
+            'geometry': 'Movement, rotation and Hold checks use original line ticks.',
+        },
         'coord': {
             'units': 'screen horizontal cells; width=16 cells, center=0, |x|<=7.9 kept',
             'formula': 'x = 16*(line_x_norm - 0.5) + positionX * 0.9 * cos(theta)',
