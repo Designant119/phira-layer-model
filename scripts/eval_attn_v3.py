@@ -230,12 +230,17 @@ def teacher_metrics(model, songs, batch=2, calib=None, temp=1.0):
 
 
 @torch.no_grad()
-def rollout_metrics(model, ck, songs, seeds=DEFAULT_SEEDS, hard_hold=False, calib=None, temp=1.0):
+def rollout_metrics(model, ck, songs, seeds=DEFAULT_SEEDS, hard_hold=False, calib=None, temp=1.0,
+                    handfeel=None):
     """Run actual autoregressive draws, using no validation x or oracle style."""
     if not seeds or any(seed < 0 for seed in seeds) or len(set(seeds)) != len(seeds) or not songs:
         raise ValueError('rollout requires charts and distinct seeds')
     total = Risk()
     runs = []
+    comparison = None
+    if handfeel is not None:
+        from handfeel_eval import Comparison
+        comparison = Comparison(songs, handfeel)
     for seed in seeds:
         run = Risk()
         for ci, s in enumerate(songs):
@@ -255,6 +260,8 @@ def rollout_metrics(model, ck, songs, seeds=DEFAULT_SEEDS, hard_hold=False, cali
                 calib=calib,
                 temp=temp,
             )
+            if comparison is not None:
+                comparison.add(ci, s, seed, x)
             cand = sk.candidates(x)
             distance = actual_distances(x, sk.b, sk.t, tail)
             bad = in_hold(distance, sk.rules.hold_clear)
@@ -271,16 +278,23 @@ def rollout_metrics(model, ck, songs, seeds=DEFAULT_SEEDS, hard_hold=False, cali
                     in_hold(distance, 1.5),
                 )
         runs.append(dict(seed=seed, **run.report(actual=True)))
-    return dict(hard_hold=hard_hold, seeds=list(seeds), per_seed=runs, **total.report(actual=True))
+    result = dict(hard_hold=hard_hold, seeds=list(seeds), per_seed=runs, **total.report(actual=True))
+    if comparison is not None:
+        result['handfeel'] = comparison.report()
+    return result
 
 
-def evaluate_model(model, ck, songs, batch=2, seeds=(), hard_hold=False, calib=None, temp=1.0):
+def evaluate_model(model, ck, songs, batch=2, seeds=(), hard_hold=False, calib=None, temp=1.0,
+                   handfeel=None):
+    if handfeel is not None and not seeds:
+        raise ValueError('handfeel requires rollout seeds')
     was_training = model.training
     model.eval()
     try:
         result = teacher_metrics(model, songs, batch, calib, temp)
         if seeds:
-            result['rollout'] = rollout_metrics(model, ck, songs, seeds, hard_hold, calib, temp)
+            result['rollout'] = rollout_metrics(model, ck, songs, seeds, hard_hold, calib, temp,
+                                                handfeel=handfeel)
         return result
     finally:
         model.train(was_training)
@@ -298,6 +312,7 @@ def evaluate(
     csv=None,
     manifest=None,
     hold_clear=None,
+    handfeel=None,
 ):
     model, ck = A.load_attn(ckpt)
     rules = A.checkpoint_rules(ck, hold_clear)
@@ -319,7 +334,7 @@ def evaluate(
         limit=limit,
         temperature=temp,
         calibration=calib.name if calib else None,
-        **evaluate_model(model, ck, songs, batch, seeds, hard_hold, calib, temp),
+        **evaluate_model(model, ck, songs, batch, seeds, hard_hold, calib, temp, handfeel=handfeel),
     )
 
 
@@ -328,6 +343,12 @@ def main():
     parser.add_argument('checkpoints', nargs='+')
     parser.add_argument('--seeds', nargs='+', type=int, default=DEFAULT_SEEDS)
     parser.add_argument('--teacher-only', action='store_true')
+    parser.add_argument('--handfeel', choices=('two', 'four'), help='infer two- or four-finger rollout paths')
+    parser.add_argument('--hand-beam', type=int, help='states retained per chord (default 12)')
+    parser.add_argument('--hand-trace', action='store_true', help='include per-note finger assignments')
+    tempo = parser.add_mutually_exclusive_group()
+    tempo.add_argument('--hand-bpm-map', type=Path, help='file,diff,bpm CSV (default tmp/handfeel_bpm.csv)')
+    tempo.add_argument('--hand-bpm', type=float, help='assume this fixed BPM for all selected charts')
     parser.add_argument('--hard-hold', action='store_true', help='diagnose deployment masking')
     parser.add_argument('--hold-clear', type=float)
     parser.add_argument('--csv')
@@ -339,6 +360,20 @@ def main():
     parser.add_argument('--limit', type=int, help='explicitly restrict to the shortest N validation charts')
     parser.add_argument('--out', type=Path)
     args = parser.parse_args()
+    handfeel = None
+    if args.handfeel:
+        import handfeel_eval as hands
+
+        if args.teacher_only:
+            parser.error('--handfeel requires rollout, remove --teacher-only')
+        try:
+            beam = hands.Config.beam_width if args.hand_beam is None else args.hand_beam
+            config = hands.Config(mode=args.handfeel, beam_width=beam)
+            handfeel = hands.Options(config, bpm=args.hand_bpm, bpm_map=args.hand_bpm_map, trace=args.hand_trace)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif args.hand_beam is not None or args.hand_trace or args.hand_bpm is not None or args.hand_bpm_map:
+        parser.error('hand options require --handfeel')
     torch.set_num_threads(args.threads)
     calib = A.load_calibration(args.calib)
     results = [
@@ -353,6 +388,7 @@ def main():
             csv=args.csv,
             manifest=args.manifest,
             hold_clear=args.hold_clear,
+            handfeel=handfeel,
         )
         for path in args.checkpoints
     ]
